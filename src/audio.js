@@ -17,13 +17,36 @@ export class Audio {
     this.ctx = new AC();
     this.master = this.ctx.createGain();
     this.master.gain.value = this.muted ? 0 : 0.55;
-    this.master.connect(this.ctx.destination);
+    const comp = this.ctx.createDynamicsCompressor();
+    comp.threshold.value = -14; comp.knee.value = 12; comp.ratio.value = 5; comp.attack.value = 0.004; comp.release.value = 0.2;
+    this.master.connect(comp);
+    comp.connect(this.ctx.destination);
+    // short generated reverb shared by sfx + music
+    this.reverb = this.ctx.createConvolver();
+    const rl = Math.floor(this.ctx.sampleRate * 1.9);
+    const ir = this.ctx.createBuffer(2, rl, this.ctx.sampleRate);
+    for (let c = 0; c < 2; c++) {
+      const d = ir.getChannelData(c);
+      for (let i = 0; i < rl; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / rl, 2.6);
+    }
+    this.reverb.buffer = ir;
+    this.wet = this.ctx.createGain();
+    this.wet.gain.value = 0.2;
+    this.reverb.connect(this.wet);
+    this.wet.connect(this.master);
     this.sfx = this.ctx.createGain();
     this.sfx.gain.value = 0.9;
     this.sfx.connect(this.master);
+    this.sfx.connect(this.reverb);
+    this.musicDuck = this.ctx.createGain();
+    this.musicDuck.connect(this.master);
+    this.musicDuck.connect(this.reverb);
     this.music = this.ctx.createGain();
     this.music.gain.value = 0.32;
-    this.music.connect(this.master);
+    this.music.connect(this.musicDuck);
+    this.pm = 1;
+    this.intensity = 0;
+    this.intensityTarget = 0;
     const len = this.ctx.sampleRate;
     this.noiseBuf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
     const d = this.noiseBuf.getChannelData(0);
@@ -49,6 +72,8 @@ export class Audio {
     const o = this.ctx.createOscillator();
     const g = this.ctx.createGain();
     o.type = type;
+    freq *= this.pm;
+    slide *= this.pm;
     o.frequency.setValueAtTime(freq, t);
     if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(20, freq + slide), t + dur);
     g.gain.setValueAtTime(0.0001, t);
@@ -80,8 +105,22 @@ export class Audio {
     s.stop(t + dur + 0.05);
   }
 
-  play(name) {
+  // Briefly dip the music so impacts punch through.
+  duck(amount = 0.45, release = 0.7) {
+    if (!this.ctx) return;
+    const g = this.musicDuck.gain, t = this.ctx.currentTime;
+    g.cancelScheduledValues(t);
+    g.setValueAtTime(g.value, t);
+    g.linearRampToValueAtTime(1 - amount, t + 0.02);
+    g.linearRampToValueAtTime(1, t + release);
+  }
+
+  setIntensity(v) { this.intensityTarget = v; }
+
+  play(name, opts = {}) {
     if (!this.ctx || this.muted) return;
+    const fixed = ['upgrade', 'win', 'lose', 'wave', 'boss', 'streak', 'ready'].includes(name);
+    this.pm = (opts.pitch || 1) * (fixed ? 1 : 1 + (Math.random() - 0.5) * 0.09);
     switch (name) {
       case 'arrow':
         if (!this.gate(name, 45)) return;
@@ -97,6 +136,7 @@ export class Audio {
         if (!this.gate(name, 50)) return;
         this.noise(0.5, { vol: 0.3, freq: 900, type: 'lowpass', slide: -750 });
         this.tone(80, 0.4, { type: 'sine', vol: 0.3, slide: -55 });
+        this.duck(0.35, 0.6);
         break;
       case 'frost':
         if (!this.gate(name, 120)) return;
@@ -153,6 +193,8 @@ export class Audio {
       case 'leak':
         this.tone(300, 0.5, { type: 'sawtooth', vol: 0.15, slide: -230 });
         this.noise(0.3, { vol: 0.15, freq: 500, type: 'lowpass' });
+        this.tone(55, 0.6, { type: 'sine', vol: 0.4, slide: -25 });
+        this.duck(0.5, 0.9);
         break;
       case 'meteor':
         this.noise(1.0, { vol: 0.22, freq: 3000, q: 0.5, type: 'bandpass', slide: -2400 });
@@ -168,9 +210,61 @@ export class Audio {
         if (!this.gate(name, 30)) return;
         this.tone(700, 0.04, { type: 'square', vol: 0.03 });
         break;
+      case 'hover':
+        if (!this.gate(name, 50)) return;
+        this.tone(1100, 0.03, { type: 'sine', vol: 0.02 });
+        break;
+      case 'thud':
+        this.tone(70, 0.3, { type: 'sine', vol: 0.4, slide: -40 });
+        this.noise(0.18, { vol: 0.22, freq: 400, type: 'lowpass', slide: -250 });
+        break;
+      case 'step':
+        if (!this.gate(name, 120)) return;
+        this.tone(55, 0.22, { type: 'sine', vol: 0.3, slide: -20 });
+        this.noise(0.1, { vol: 0.1, freq: 300, type: 'lowpass' });
+        break;
+      case 'ding':
+        if (!this.gate(name, 40)) return;
+        this.tone(1760, 0.18, { type: 'sine', vol: 0.045 });
+        this.tone(2637, 0.22, { type: 'sine', vol: 0.025, delay: 0.03 });
+        break;
+      case 'crit':
+        this.tone(1568, 0.12, { type: 'triangle', vol: 0.06 });
+        this.tone(2093, 0.24, { type: 'triangle', vol: 0.05, delay: 0.06 });
+        break;
+      case 'shatter':
+        if (!this.gate(name, 60)) return;
+        this.noise(0.22, { vol: 0.12, freq: 6000, q: 0.6, type: 'highpass' });
+        this.tone(2400, 0.2, { type: 'triangle', vol: 0.03, slide: -1500 });
+        break;
+      case 'whoosh':
+        this.noise(0.7, { vol: 0.14, freq: 400, q: 0.8, type: 'bandpass', slide: 2200 });
+        break;
+      case 'impact':
+        this.tone(60, 0.9, { type: 'sine', vol: 0.5, slide: -35 });
+        this.noise(0.8, { vol: 0.4, freq: 1400, type: 'lowpass', slide: -1200 });
+        this.noise(0.12, { vol: 0.3, freq: 5000, type: 'highpass' });
+        this.duck(0.7, 1.2);
+        break;
+      case 'heart':
+        this.tone(62, 0.16, { type: 'sine', vol: 0.45, slide: -20 });
+        this.tone(58, 0.16, { type: 'sine', vol: 0.35, slide: -18, delay: 0.17 });
+        break;
+      case 'ready':
+        [880, 1319].forEach((f, i) => this.tone(f, 0.25, { type: 'sine', vol: 0.06, delay: i * 0.1 }));
+        break;
+      case 'streak': {
+        const base = opts.tier || 0;
+        [392, 523, 659, 784, 1047].slice(0, 3 + Math.min(2, base)).forEach((f, i) => {
+          this.tone(f * (1 + base * 0.06), 0.28, { type: 'sawtooth', vol: 0.05, delay: i * 0.06 });
+          this.tone(f * (1 + base * 0.06) * 2, 0.3, { type: 'triangle', vol: 0.04, delay: i * 0.06 });
+        });
+        break;
+      }
     }
   }
 
+  // Lookahead scheduler: ambient pad/arp always on; a taiko + hat + bass-pulse layer fades in with intensity.
   startMusic() {
     if (this.musicOn || !this.ctx) return;
     this.musicOn = true;
@@ -181,16 +275,20 @@ export class Audio {
       [55, 59, 62], // G
     ];
     const hz = (n) => 440 * Math.pow(2, (n - 69) / 12);
-    let step = 0;
     const filt = this.ctx.createBiquadFilter();
     filt.type = 'lowpass';
     filt.frequency.value = 1400;
     filt.connect(this.music);
-    const bar = () => {
-      if (!this.ctx) return;
-      const chord = chords[step % 4];
-      const t0 = this.ctx.currentTime;
-      // pad
+    this.musicFilter = filt;
+    const drums = this.ctx.createGain();
+    drums.gain.value = 0;
+    drums.connect(this.music);
+    this.drumBus = drums;
+    const STEP = 0.25; // 16 steps per 4s bar, 2 bars per chord
+    let step = 0;
+    let next = this.ctx.currentTime + 0.1;
+
+    const pad = (t0, chord) => {
       for (const n of chord) {
         for (const det of [-6, 6]) {
           const o = this.ctx.createOscillator();
@@ -207,7 +305,6 @@ export class Audio {
           o.stop(t0 + 8);
         }
       }
-      // bass
       const b = this.ctx.createOscillator();
       const bg = this.ctx.createGain();
       b.type = 'sine';
@@ -219,25 +316,101 @@ export class Audio {
       bg.connect(this.music);
       b.start(t0);
       b.stop(t0 + 8);
-      // pluck arpeggio
-      const arp = [0, 1, 2, 1, 2, 1, 0, 2];
-      for (let i = 0; i < 8; i++) {
-        const o = this.ctx.createOscillator();
-        const g = this.ctx.createGain();
-        const t = t0 + i * 1.0 + 0.05;
-        o.type = 'sine';
-        o.frequency.value = hz(chord[arp[i]] + 24);
-        g.gain.setValueAtTime(0.0001, t);
-        g.gain.exponentialRampToValueAtTime(0.08, t + 0.01);
-        g.gain.exponentialRampToValueAtTime(0.0001, t + 1.6);
-        o.connect(g);
-        g.connect(filt);
-        o.start(t);
-        o.stop(t + 1.7);
-      }
-      step++;
     };
-    bar();
-    this.musicTimer = setInterval(bar, 8000);
+    const pluck = (t, note, vol = 0.08) => {
+      const o = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      o.type = 'sine';
+      o.frequency.value = hz(note);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 1.6);
+      o.connect(g);
+      g.connect(filt);
+      o.start(t);
+      o.stop(t + 1.7);
+    };
+    const taiko = (t, vol) => {
+      const o = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(130, t);
+      o.frequency.exponentialRampToValueAtTime(48, t + 0.22);
+      g.gain.setValueAtTime(vol, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.45);
+      o.connect(g);
+      g.connect(drums);
+      o.start(t);
+      o.stop(t + 0.5);
+      const s = this.ctx.createBufferSource();
+      s.buffer = this.noiseBuf;
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'lowpass';
+      f.frequency.value = 500;
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(vol * 0.5, t);
+      ng.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
+      s.connect(f); f.connect(ng); ng.connect(drums);
+      s.start(t, Math.random() * 0.5);
+      s.stop(t + 0.15);
+    };
+    const hat = (t, vol) => {
+      const s = this.ctx.createBufferSource();
+      s.buffer = this.noiseBuf;
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'highpass';
+      f.frequency.value = 7000;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(vol, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
+      s.connect(f); f.connect(g); g.connect(drums);
+      s.start(t, Math.random() * 0.5);
+      s.stop(t + 0.08);
+    };
+    const bassPulse = (t, note, vol) => {
+      const o = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      o.type = 'sawtooth';
+      o.frequency.value = hz(note);
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'lowpass';
+      f.frequency.value = 380;
+      g.gain.setValueAtTime(vol, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
+      o.connect(f); f.connect(g); g.connect(drums);
+      o.start(t);
+      o.stop(t + 0.25);
+    };
+
+    const arp = [0, 1, 2, 1, 2, 1, 0, 2];
+    const tick = () => {
+      if (!this.ctx) return;
+      // ease intensity + open the filter with it
+      this.intensity += (this.intensityTarget - this.intensity) * 0.08;
+      const I = this.intensity;
+      const now = this.ctx.currentTime;
+      this.drumBus.gain.setTargetAtTime(Math.min(1, I * 1.4), now, 0.3);
+      filt.frequency.setTargetAtTime(1100 + I * 2600, now, 0.4);
+      while (next < now + 0.35) {
+        const chord = chords[Math.floor(step / 32) % 4];
+        const sIn = step % 32;
+        if (sIn === 0) pad(next, chord);
+        if (sIn % 4 === 0) pluck(next + 0.05, chord[arp[(sIn / 4) % 8]] + 24);
+        // pad+arp arpeggio doubles up an octave when it gets hot
+        if (I > 0.55 && sIn % 4 === 2) pluck(next, chord[arp[((sIn - 2) / 4 + 3) % 8]] + 36, 0.035);
+        if (I > 0.08) {
+          const b = sIn % 16;
+          if (b === 0 || b === 8 || (I > 0.6 && b === 10)) taiko(next, 0.34 + I * 0.2);
+          if (I > 0.35 && (b === 4 || b === 12)) taiko(next, 0.18);
+          if (I > 0.25 && sIn % 2 === 0) hat(next, 0.035 + (sIn % 4 === 2 ? 0.02 : 0));
+          if (I > 0.7) hat(next + STEP / 2, 0.025);
+          if (I > 0.45 && sIn % 2 === 0) bassPulse(next, chord[0] - 12 + (sIn % 8 === 6 ? 7 : 0), 0.1);
+        }
+        next += STEP;
+        step++;
+      }
+    };
+    tick();
+    this.musicTimer = setInterval(tick, 60);
   }
 }

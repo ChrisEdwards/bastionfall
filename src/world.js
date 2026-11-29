@@ -330,11 +330,20 @@ export function createWorld(scene) {
   swirl.position.set(0, 0.98, 0);
   swirl.rotation.y = Math.PI / 2;
   portal.add(swirl);
-  updaters.push((t) => {
-    swirl.rotation.z = t * 0.9;
-    ringMesh.rotation.z = t * 0.4;
-    const s = 1 + Math.sin(t * 3) * 0.03;
+  const portalLight = new THREE.PointLight('#a860ff', 0, 9, 2);
+  portalLight.position.set(pp.x + 0.4, 1.1, pp.z);
+  scene.add(portalLight);
+  let surgeT = 0;
+  const ringBase = ringMesh.material;
+  updaters.push((t, dt) => {
+    surgeT = Math.max(0, surgeT - dt * 0.9);
+    swirl.rotation.z = t * (0.9 + surgeT * 6);
+    ringMesh.rotation.z = t * 0.4 + surgeT * 3;
+    const s = 1 + Math.sin(t * 3) * 0.03 + surgeT * 0.25;
     swirl.scale.setScalar(s);
+    ringMesh.scale.setScalar(1 + surgeT * 0.12);
+    ringBase.emissiveIntensity = 2.2 + surgeT * 4;
+    portalLight.intensity = 6 + Math.sin(t * 3) * 1.5 + surgeT * 70;
   });
   const portalPos = new THREE.Vector3(pp.x + 0.2, 0.9, pp.z);
 
@@ -460,6 +469,7 @@ export function createWorld(scene) {
     portalPos,
     keepPos: keepWorld,
     flashKeep: () => { keepFlash = 1; },
+    surge: (k = 1) => { surgeT = Math.min(2, surgeT + k); },
     update(t, dt) { for (const u of updaters) u(t, dt); },
   };
 }
