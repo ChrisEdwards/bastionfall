@@ -2,16 +2,20 @@
 // cloud sea, swaying grass, birds, petals, waterfall, portal and keep.
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { GRID_W, GRID_H, WAYPOINTS, PORTAL_TILE, KEEP_TILE, ELEV_STEP, mulberry32 } from './config.js';
-import { rasterize, tileToWorld, buildElevation } from './path.js';
+import { HEX, KEEP_CELL, PORTAL_CELL, ROUTE, mulberry32 } from './config.js';
+import { cellKey, hexDist, inHex, vertexAngle } from './hex.js';
+import { cellToWorld, buildRoadPoints } from './path.js';
 import { geo, M, G, put } from './models.js';
-import { tex, triMat } from './textures.js';
+import { triMat } from './textures.js';
+import { buildTerrain, hash } from './terrain.js';
 
-const hash = (a, b) => {
-  const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453;
-  return s - Math.floor(s);
-};
 const lerp = (a, b, k) => a + (b - a) * k;
+
+// random point inside a pointy-top hexagon of circumradius s (rejection sampling)
+function hexPoint(rnd, s, out = [0, 0]) {
+  do { out[0] = (rnd() * 2 - 1) * s * 0.866; out[1] = (rnd() * 2 - 1) * s; } while (!inHex(out[0], out[1], s));
+  return out;
+}
 
 function colored(g, color, tx = 0, ty = 0, tz = 0, sx = 1, sy = 1, sz = 1) {
   const out = g.index ? g.toNonIndexed() : g.clone();
@@ -158,12 +162,7 @@ void main(){
 
 export function createWorld(scene) {
   const rnd = mulberry32(20261128);
-  const pathSet = rasterize(WAYPOINTS);
-  const blocked = new Set();
-  const key = (c, r) => c + ',' + r;
-  const elev = buildElevation(pathSet);
-  const elevOf = (c, r) => elev.get(key(c, r)) || 0;
-  const inGrid = (c, r) => c >= 0 && r >= 0 && c < GRID_W && r < GRID_H;
+  const key = cellKey;
   const updaters = [];
   const dummy = new THREE.Object3D();
   const col = new THREE.Color();
@@ -212,105 +211,23 @@ export function createWorld(scene) {
   sea.position.y = -30;
   scene.add(sea);
 
-  // ----- tiles (three textured instanced meshes: grass, cobble path, mossy border) -----
-  const tiles = [];
-  const forced = new Set();
-  for (let c = -5; c <= -2; c++) for (let r = 0; r <= 4; r++) forced.add(key(c, r));
-  for (let c = 20; c <= 24; c++) for (let r = 3; r <= 7; r++) forced.add(key(c, r));
-  for (let r = -7; r <= GRID_H + 6; r++) {
-    for (let c = -7; c <= GRID_W + 6; c++) {
-      const inner = inGrid(c, r);
-      const dx = Math.max(-c, 0, c - (GRID_W - 1));
-      const dy = Math.max(-r, 0, r - (GRID_H - 1));
-      const d = Math.hypot(dx, dy);
-      const isPath = pathSet.has(key(c, r));
-      if (inner || isPath || forced.has(key(c, r)) || d < 2.2 + hash(c, r) * 1.7) {
-        tiles.push({ c, r, inner, isPath, d });
-      }
-    }
-  }
-  const sideTex = tex('dirtside');
-  const sideMat = new THREE.MeshStandardMaterial({ map: sideTex, roughness: 1, flatShading: true });
-  const grassTop = triMat('grass', '#ffffff', { scale: 0.5, bump: 7, gain: 1.0, world: true, macro: true, roughness: 0.95 });
-  const pathTop = triMat('cobble', '#ffffff', { scale: 0.5, bump: 10, gain: 1.0, world: true, macro: true, roughness: 0.9 });
-  const borderTop = triMat('grass', '#ffffff', { scale: 0.5, bump: 7, gain: 1.0, world: true, macro: true, roughness: 0.95, name: 'border' });
-  const tileGeo = new THREE.BoxGeometry(0.996, 0.6, 0.996);
-  const kinds = { grass: [], path: [], border: [] };
-  for (const t of tiles) kinds[t.isPath ? 'path' : t.inner ? 'grass' : 'border'].push(t);
-  const tileMeshes = [];
-  for (const [kind, top] of [['grass', grassTop], ['path', pathTop], ['border', borderTop]]) {
-    const list = kinds[kind];
-    const mesh = new THREE.InstancedMesh(tileGeo, [sideMat, sideMat, top, sideMat, sideMat, sideMat], Math.max(1, list.length));
-    mesh.receiveShadow = true;
-    mesh.castShadow = true;
-    list.forEach((t, i) => {
-      let topY = 0;
-      const lv = kind === 'grass' ? elevOf(t.c, t.r) : 0;
-      if (kind === 'path') {
-        topY = -0.05;
-        col.setRGB(1, 1, 1).multiplyScalar(0.92 + hash(t.r, t.c) * 0.16);
-      } else if (kind === 'grass') {
-        col.setRGB(1, 1, 1).offsetHSL((hash(t.c, t.r) - 0.5) * 0.02 + lv * 0.004, 0, (hash(t.r, t.c) - 0.5) * 0.05 + ((t.c + t.r) & 1 ? 0.012 : 0) + lv * 0.03);
-      } else {
-        topY = (hash(t.r, t.c + 9) - 0.5) * 0.16 - 0.02;
-        col.setRGB(0.9, 0.95, 0.9).offsetHSL((hash(t.c, t.r) - 0.5) * 0.03, 0, (hash(t.r, t.c) - 0.5) * 0.05 - t.d * 0.03);
-      }
-      const w = tileToWorld(t.c, t.r);
-      const lift = lv * ELEV_STEP;
-      dummy.position.set(w.x, topY - 0.3 + lift / 2, w.z);
-      dummy.rotation.set(0, 0, 0);
-      dummy.scale.set(1, 1 + lift / 0.6, 1);
-      dummy.updateMatrix();
-      mesh.setMatrixAt(i, dummy.matrix);
-      mesh.setColorAt(i, col);
-      t.top = topY + lift;
-    });
-    mesh.count = list.length;
-    scene.add(mesh);
-    tileMeshes.push(mesh);
-  }
-
-  // soil under the tiles (hides seams) and the rocky underbelly
-  const R = { x: 17, z: 13 };
-  const soil = new THREE.Mesh(
-    new THREE.CylinderGeometry(1, 1, 0.5, 40),
-    triMat('rock', '#4a3424', { scale: 0.3, bump: 6, gain: 1.0, world: true, roughness: 1 }),
-  );
-  soil.scale.set(R.x * 0.86, 1, R.z * 0.84);
-  soil.position.y = -0.4;
-  scene.add(soil);
-
-  const rockGeo = new THREE.CylinderGeometry(1, 0.0, 1, 36, 10, true);
-  const rp = rockGeo.attributes.position;
-  const rc = new Float32Array(rp.count * 3);
-  const rockDepth = 12;
-  const profile = (t) => Math.pow(Math.max(0, 1 - t), 0.72);
-  for (let i = 0; i < rp.count; i++) {
-    const x = rp.getX(i), y = rp.getY(i), z = rp.getZ(i);
-    const t = 0.5 - y; // 0 top .. 1 tip
-    const ang = Math.atan2(z, x);
-    const n = Math.sin(ang * 5 + t * 9) * 0.5 + Math.sin(ang * 11 - t * 5) * 0.3 + hash(Math.round(ang * 30), Math.round(t * 10)) * 0.4;
-    const rad = profile(t) * (1 + n * 0.16 * Math.min(1, t * 3));
-    rp.setXYZ(i, Math.cos(ang) * rad * R.x * 0.99, -0.3 - t * rockDepth + (t > 0.01 && t < 0.99 ? n * 0.5 : 0), Math.sin(ang) * rad * R.z * 0.99);
-    const c = new THREE.Color().set('#8a6a4c').lerp(new THREE.Color('#5c5670'), Math.min(1, t * 2.2)).lerp(new THREE.Color('#3a3450'), Math.max(0, t - 0.5) * 1.6);
-    const j = 0.9 + hash(i, 3) * 0.2;
-    rc[i * 3] = c.r * j; rc[i * 3 + 1] = c.g * j; rc[i * 3 + 2] = c.b * j;
-  }
-  rockGeo.setAttribute('color', new THREE.BufferAttribute(rc, 3));
-  rockGeo.computeVertexNormals();
-  const rock = new THREE.Mesh(rockGeo, triMat('rock', '#ffffff', { vertexColors: true, scale: 0.26, bump: 11, gain: 1.45, world: true, roughness: 1, side: THREE.DoubleSide }));
-  rock.castShadow = true;
-  scene.add(rock);
+  // ----- terrain: beveled hex tiles + the rock underbelly (see terrain.js) -----
+  const terrain = buildTerrain(scene);
+  const { cells, list: cellList, pathSet } = terrain;
+  const cellAt = (q, r) => cells.get(key(q, r));
+  const elevOf = (q, r) => cellAt(q, r)?.lv || 0;
+  const inGrid = (q, r) => !!cellAt(q, r)?.inner;
+  const blocked = new Set();   // decor-filled cells
+  const noBuild = new Set();   // blocked + the keep's footprint
 
   // glowing crystals hanging off the underside (they pulse with the music)
   const gemMat = new THREE.MeshStandardMaterial({ color: '#7fe0ff', emissive: '#4fc8ff', emissiveIntensity: 1.8, flatShading: true });
   const gemMat2 = new THREE.MeshStandardMaterial({ color: '#d09bff', emissive: '#b060ff', emissiveIntensity: 1.8, flatShading: true });
-  for (let i = 0; i < 26; i++) {
+  for (let i = 0; i < 28; i++) {
     const t = 0.1 + rnd() * 0.5;
     const ang = rnd() * Math.PI * 2;
-    const rad = profile(t) * 0.97;
     const m = new THREE.Mesh(geo('cone', 0.22, 1.2 + rnd() * 1.6, 5), i % 3 ? gemMat : gemMat2);
-    m.position.set(Math.cos(ang) * rad * R.x, -0.3 - t * rockDepth, Math.sin(ang) * rad * R.z);
+    terrain.rockPoint(ang, t, m.position);
     m.rotation.set(Math.PI + (rnd() - 0.5) * 0.7, rnd() * 6, (rnd() - 0.5) * 0.7);
     scene.add(m);
   }
@@ -372,51 +289,58 @@ export function createWorld(scene) {
   };
   const tint = () => col.setScalar(0.85 + rnd() * 0.3);
 
-  // blocked tiles inside the grid
-  const nearSpecial = (c, r) => Math.hypot(c - PORTAL_TILE[0], r - PORTAL_TILE[1]) < 3 || Math.hypot(c - KEEP_TILE[0], r - KEEP_TILE[1]) < 3;
-  let guard = 0;
-  while (blocked.size < 16 && guard++ < 500) {
-    const c = Math.floor(rnd() * GRID_W), r = Math.floor(rnd() * GRID_H);
-    if (pathSet.has(key(c, r)) || blocked.has(key(c, r)) || nearSpecial(c, r)) continue;
-    blocked.add(key(c, r));
+  // groves and boulder fields on a few grass hexes (never near the portal, the keep or the road's first bend)
+  const grass = cellList.filter((c) => c.kind === 'grass');
+  const nearSpecial = (q, r) => hexDist(q, r, KEEP_CELL[0], KEEP_CELL[1]) <= 2 || hexDist(q, r, PORTAL_CELL[0], PORTAL_CELL[1]) <= 3;
+  const nearRoad = (c) => ROUTE.some(([pq, pr]) => hexDist(c.q, c.r, pq, pr) <= 1);
+  const free = (c) => c && c.kind === 'grass' && !blocked.has(key(c.q, c.r)) && !nearSpecial(c.q, c.r) && !nearRoad(c);
+  for (let seed = 0, guard = 0; seed < 7 && guard++ < 400;) {
+    const c = grass[Math.floor(rnd() * grass.length)];
+    if (!free(c)) continue;
+    blocked.add(key(c.q, c.r));
+    for (let k = 0, n = 1 + Math.floor(rnd() * 3); k < n; k++) {
+      const d = Math.floor(rnd() * 6);
+      const nb = cellAt(c.q + [1, 1, 0, -1, -1, 0][d], c.r + [0, -1, -1, 0, 1, 1][d]);
+      if (free(nb)) blocked.add(key(nb.q, nb.r));
+    }
+    seed++;
   }
+  for (const c of cellList) if (c.kind === 'grass' && hexDist(c.q, c.r, KEEP_CELL[0], KEEP_CELL[1]) <= 1) noBuild.add(key(c.q, c.r));
+  for (const k of blocked) noBuild.add(k);
   for (const k of blocked) {
-    const [c, r] = k.split(',').map(Number);
-    const w = tileToWorld(c, r);
+    const c = cells.get(k);
     const roll = rnd();
     const s = 0.95 + rnd() * 0.45;
-    const y = elevOf(c, r) * ELEV_STEP;
-    if (roll < 0.35) place(pine, w.x, y, w.z, s, tint());
-    else if (roll < 0.55) place(oak, w.x, y, w.z, s, tint());
-    else if (roll < 0.85) place(rocks, w.x, y, w.z, s * 1.4, tint());
-    else place(crystals, w.x, y, w.z, s * 1.3, tint());
+    const ox = (rnd() - 0.5) * 0.24, oz = (rnd() - 0.5) * 0.24;
+    if (roll < 0.35) place(pine, c.x + ox, c.top, c.z + oz, s, tint());
+    else if (roll < 0.55) place(oak, c.x + ox, c.top, c.z + oz, s, tint());
+    else if (roll < 0.85) place(rocks, c.x + ox, c.top, c.z + oz, s * 1.4, tint());
+    else place(crystals, c.x + ox, c.top, c.z + oz, s * 1.3, tint());
   }
-  // border foliage
-  for (const t of tiles) {
-    if (t.inner || t.isPath || forced.has(key(t.c, t.r))) continue;
-    const w = tileToWorld(t.c, t.r);
+  // rim foliage
+  for (const t of cellList) {
+    if (t.kind !== 'border' || hexDist(t.q, t.r, PORTAL_CELL[0], PORTAL_CELL[1]) <= 2 || t.z > 3) continue; // nothing tall in front of the map
     const roll = rnd();
     const ox = (rnd() - 0.5) * 0.4, oz = (rnd() - 0.5) * 0.4;
     const s = 0.9 + rnd() * 0.7;
-    if (roll < 0.34) place(pine, w.x + ox, t.top, w.z + oz, s * 1.2, tint());
-    else if (roll < 0.52) place(oak, w.x + ox, t.top, w.z + oz, s * 1.2, tint());
-    else if (roll < 0.64) place(rocks, w.x + ox, t.top, w.z + oz, s * 1.3, tint());
-    else if (roll < 0.8) place(bush, w.x + ox, t.top, w.z + oz, s * 1.4, tint());
-    else if (roll < 0.86) place(crystals, w.x + ox, t.top, w.z + oz, s * 1.2, tint());
+    if (roll < 0.34) place(pine, t.x + ox, t.top, t.z + oz, s * 1.2, tint());
+    else if (roll < 0.52) place(oak, t.x + ox, t.top, t.z + oz, s * 1.2, tint());
+    else if (roll < 0.64) place(rocks, t.x + ox, t.top, t.z + oz, s * 1.3, tint());
+    else if (roll < 0.8) place(bush, t.x + ox, t.top, t.z + oz, s * 1.4, tint());
+    else if (roll < 0.86) place(crystals, t.x + ox, t.top, t.z + oz, s * 1.2, tint());
   }
-  // bushes in the grid corners of blocked-free tiles + flowers on grass
+  // wildflowers near the hex edges and tiny bushes tucked into its corners
   const palette = ['#ff6b8a', '#ffd84a', '#ffffff', '#b58cff', '#ff9a4a'].map((c) => new THREE.Color(c));
-  for (const t of tiles) {
-    if (!t.inner || t.isPath || blocked.has(key(t.c, t.r))) continue;
-    const w = tileToWorld(t.c, t.r);
+  for (const t of grass) {
+    if (blocked.has(key(t.q, t.r))) continue;
     if (rnd() < 0.55) {
       const a = rnd() * Math.PI * 2;
-      const rr = 0.38 + rnd() * 0.08;
-      place(flowers, w.x + Math.cos(a) * rr, t.top, w.z + Math.sin(a) * rr, 0.8 + rnd() * 0.6, palette[Math.floor(rnd() * palette.length)]);
+      const rr = 0.46 + rnd() * 0.1;
+      place(flowers, t.x + Math.cos(a) * rr, t.top, t.z + Math.sin(a) * rr, 0.8 + rnd() * 0.6, palette[Math.floor(rnd() * palette.length)]);
     }
     if (rnd() < 0.2) {
-      const sx = rnd() < 0.5 ? -1 : 1, sz = rnd() < 0.5 ? -1 : 1;
-      place(bush, w.x + sx * 0.4, t.top, w.z + sz * 0.4, 0.55 + rnd() * 0.3, tint());
+      const a = vertexAngle(Math.floor(rnd() * 6));
+      place(bush, t.x + Math.cos(a) * HEX * 0.78, t.top, t.z + Math.sin(a) * HEX * 0.78, 0.5 + rnd() * 0.3, tint());
     }
   }
   for (const m of [pine, oak, rocks, bush, crystals, flowers]) {
@@ -451,19 +375,20 @@ export function createWorld(scene) {
           mvPosition = modelViewMatrix * mvPosition;
           gl_Position = projectionMatrix * mvPosition;`);
     };
-    const spots = tiles.filter((t) => !t.isPath && !blocked.has(key(t.c, t.r)));
-    const MAXB = 9000;
+    const spots = cellList.filter((t) => t.kind !== 'path' && !blocked.has(key(t.q, t.r)));
+    const MAXB = 11000;
     const blades = new THREE.InstancedMesh(bg, bm, MAXB);
     blades.receiveShadow = true;
     let n = 0;
+    const pt = [0, 0];
     for (const t of spots) {
-      const w = tileToWorld(t.c, t.r);
-      const per = t.inner ? 9 : 7;
+      const per = t.inner ? 10 : 7;
       for (let i = 0; i < per && n < MAXB; i++) {
-        let ox = (rnd() - 0.5) * 0.96, oz = (rnd() - 0.5) * 0.96;
+        hexPoint(rnd, HEX * 0.95, pt);
+        let ox = pt[0], oz = pt[1];
         if (t.inner && Math.hypot(ox, oz) < 0.3) { const k = 0.3 / Math.max(0.01, Math.hypot(ox, oz)); ox *= k; oz *= k; }
         const h = (t.inner ? 0.08 : 0.12) + rnd() * 0.1;
-        dummy.position.set(w.x + ox, t.top ?? 0, w.z + oz);
+        dummy.position.set(t.x + ox, t.top, t.z + oz);
         dummy.rotation.set(0, rnd() * Math.PI, (rnd() - 0.5) * 0.3);
         dummy.scale.set(0.035 + rnd() * 0.025, h, 1);
         dummy.updateMatrix();
@@ -484,12 +409,12 @@ export function createWorld(scene) {
   pebbles.castShadow = true;
   pebbles.receiveShadow = true;
   pebbles.count = 0;
-  for (const t of tiles) {
-    if (!t.isPath) continue;
-    const w = tileToWorld(t.c, t.r);
+  for (const t of cellList) {
+    if (t.kind !== 'path') continue;
     for (let i = 0; i < 2; i++) {
       if (pebbles.count >= 400) break;
-      dummy.position.set(w.x + (rnd() - 0.5) * 0.8, -0.05, w.z + (rnd() - 0.5) * 0.8);
+      const [ox, oz] = hexPoint(rnd, HEX * 0.9);
+      dummy.position.set(t.x + ox, -0.05, t.z + oz);
       dummy.rotation.set(rnd() * 3, rnd() * 3, rnd() * 3);
       dummy.scale.set(0.6 + rnd() * 0.9, 0.5, 0.6 + rnd() * 0.9);
       dummy.updateMatrix();
@@ -499,9 +424,15 @@ export function createWorld(scene) {
   scene.add(pebbles);
 
   // ----- portal -----
+  // the road's first and last headings orient the portal arch and the keep's door
+  const road = buildRoadPoints();
+  const heading = (a, b) => { const dx = b.x - a.x, dz = b.z - a.z, l = Math.hypot(dx, dz) || 1; return { x: dx / l, z: dz / l }; };
+  const inDir = heading(road[0], road[1]);
+  const outDir = heading(road[road.length - 2], road[road.length - 1]);
   const portal = new THREE.Group();
-  const pp = tileToWorld(PORTAL_TILE[0], PORTAL_TILE[1]);
-  portal.position.set(pp.x - 0.25, -0.05, pp.z);
+  const pp = cellToWorld(PORTAL_CELL[0], PORTAL_CELL[1]);
+  portal.position.set(pp.x - inDir.x * 0.25, -0.05, pp.z - inDir.z * 0.25);
+  portal.rotation.y = -Math.atan2(inDir.z, inDir.x);
   scene.add(portal);
   const stone = M('#7c7a8a', { tex: 'brick', ts: 1.2, bump: 8 }), stoneDark = M('#55535f', { tex: 'rock', ts: 1.6, bump: 8 });
   for (const s of [-1, 1]) {
@@ -519,7 +450,7 @@ export function createWorld(scene) {
   swirl.rotation.y = Math.PI / 2;
   portal.add(swirl);
   const portalLight = new THREE.PointLight('#a860ff', 0, 9, 2);
-  portalLight.position.set(pp.x + 0.4, 1.1, pp.z);
+  portalLight.position.set(pp.x + inDir.x * 0.4, 1.1, pp.z + inDir.z * 0.4);
   scene.add(portalLight);
   let surgeT = 0, beatK = 0;
   const ringBase = ringMesh.material;
@@ -537,12 +468,14 @@ export function createWorld(scene) {
     gemMat2.emissiveIntensity = 1.8 + beatK * 1.6;
     crystalMat.emissiveIntensity = 0.9 + beatK * 0.9;
   });
-  const portalPos = new THREE.Vector3(pp.x + 0.2, 0.9, pp.z);
+  const portalPos = new THREE.Vector3(pp.x + inDir.x * 0.2, 0.9, pp.z + inDir.z * 0.2);
 
   // ----- keep -----
   const keep = new THREE.Group();
-  const kp = tileToWorld(KEEP_TILE[0], KEEP_TILE[1]);
-  keep.position.set(kp.x + 0.25, 0, kp.z);
+  const kp = cellToWorld(KEEP_CELL[0], KEEP_CELL[1]);
+  keep.position.set(kp.x, 0, kp.z);
+  keep.rotation.y = -Math.atan2(outDir.z, outDir.x);   // the door (local -x) faces the approaching road
+  keep.scale.setScalar(1.12);
   scene.add(keep);
   const keepMats = [];
   const km = (color, o = {}) => {
@@ -571,7 +504,8 @@ export function createWorld(scene) {
   put(keep, geo('box', 0.04, 0.35, 0.3), winMat, -0.64, 0.6, 0);
   for (const dz of [-0.55, 0.55]) put(keep, geo('box', 0.04, 0.3, 0.18), M('#ffcf6a', { emissive: '#ffb347', emissiveIntensity: 1.6 }), -0.61, 1.0, dz);
   let keepFlash = 0;
-  const keepWorld = new THREE.Vector3(kp.x - 0.3, 0.8, kp.z);
+  const keepWorld = new THREE.Vector3(kp.x - outDir.x * 0.5, 0.8, kp.z - outDir.z * 0.5);
+  const keepTop = new THREE.Vector3(kp.x, 2.7, kp.z);
   updaters.push((t, dt) => {
     if (keepFlash > 0) keepFlash = Math.max(0, keepFlash - dt * 2.2);
     for (const m of keepMats) m.emissiveIntensity = keepFlash * 1.5;
@@ -592,9 +526,8 @@ export function createWorld(scene) {
       g.add(m);
     }
     const ang = rnd() * Math.PI * 2;
-    const dist = 26 + rnd() * 50;
-    const high = i < 6;
-    g.position.set(Math.cos(ang) * dist * 1.3, high ? 6 + rnd() * 8 : -18 + rnd() * 10, Math.sin(ang) * dist);
+    const dist = 36 + rnd() * 50;   // always beneath the island, never between the camera and the map
+    g.position.set(Math.cos(ang) * dist * 1.3, -30 + rnd() * 16, Math.sin(ang) * dist);
     g.userData.speed = 0.25 + rnd() * 0.4;
     g.scale.setScalar(1 + rnd() * 0.8);
     scene.add(g);
@@ -626,8 +559,8 @@ export function createWorld(scene) {
       g.add(t);
     }
     const ang = (i / 7) * Math.PI * 2 + rnd();
-    const dist = 22 + rnd() * 9;
-    g.position.set(Math.cos(ang) * dist * 1.25, -2 + rnd() * 6, Math.sin(ang) * dist * 0.9);
+    const dist = 20 + rnd() * 9;
+    g.position.set(Math.cos(ang) * dist * 1.25, -2 + rnd() * 6, Math.min(8, Math.sin(ang) * dist * 0.9));
     g.userData = { base: g.position.y, ph: rnd() * 6 };
     scene.add(g);
     floaters.push(g);
@@ -694,7 +627,7 @@ export function createWorld(scene) {
     wl.add(a); wr.add(b);
     g.add(wl, wr);
     g.scale.setScalar(1.6);
-    g.userData = { wl, wr, R: 20 + (i % 3) * 5 + rnd() * 3, y: 9 + rnd() * 6, ph: rnd() * 6.28, sp: 0.07 + rnd() * 0.04, flap: 7 + rnd() * 3 };
+    g.userData = { wl, wr, R: 30 + (i % 3) * 5 + rnd() * 3, y: 12 + rnd() * 8, ph: rnd() * 6.28, sp: 0.07 + rnd() * 0.04, flap: 7 + rnd() * 3 };
     scene.add(g);
     birds.push(g);
   }
@@ -712,10 +645,10 @@ export function createWorld(scene) {
   // ----- waterfall off the front rim -----
   let wfPos = null;
   {
+    // the southernmost rim hex on the camera's left
     let best = null;
-    for (const t of tiles) if (t.c >= 2 && t.c <= 6 && (!best || tileToWorld(t.c, t.r).z > tileToWorld(best.c, best.r).z)) best = t;
-    const w = tileToWorld(best.c, best.r);
-    wfPos = new THREE.Vector3(w.x, -0.15, w.z + 0.35);
+    for (const t of cellList) if (t.x > -6 && t.x < -1 && (!best || t.z > best.z)) best = t;
+    wfPos = new THREE.Vector3(best.x, -0.15, best.z + HEX * 0.82);
     const fallMat = new THREE.ShaderMaterial({
       uniforms: { uTime },
       transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, fog: false,
@@ -801,12 +734,17 @@ export function createWorld(scene) {
     pathSet,
     blocked,
     key,
+    cells,
+    cellAt,
     inGrid,
     elevOf,
-    heightOf: (c, r) => elevOf(c, r) * ELEV_STEP,
-    canBuild: (c, r) => inGrid(c, r) && !pathSet.has(key(c, r)) && !blocked.has(key(c, r)),
+    // walking surface height of any island hex (0 off-island)
+    heightOf: (q, r) => cellAt(q, r)?.top ?? 0,
+    canBuild: (q, r) => { const c = cellAt(q, r); return !!c && c.inner && c.kind === 'grass' && !noBuild.has(key(q, r)); },
+    buildable: () => cellList.filter((c) => c.inner && c.kind === 'grass' && !noBuild.has(key(c.q, c.r))),
     portalPos,
     keepPos: keepWorld,
+    keepTop,
     flashKeep: () => { keepFlash = 1; },
     surge: (k = 1) => { surgeT = Math.min(2, surgeT + k); },
     beat: (k = 1) => { beatK = Math.max(beatK, k); },

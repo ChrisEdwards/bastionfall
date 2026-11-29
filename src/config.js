@@ -1,27 +1,31 @@
 // Static game data: map, towers, enemies, waves.
+import { turtle } from './hex.js';
 
-export const GRID_W = 20;
-export const GRID_H = 13;
 export const MAX_WAVES = 30;
 export const START_GOLD = 240;
 export const START_LIVES = 20;
 export const SELL_RATIO = 0.7;
 
-// Terrain elevation: grass tiles can be raised up to MAX_ELEV steps. Towers on high ground see further.
+// Hex island (pointy-top hexes, axial coords q,r). HEX is the circumradius in world units.
+// The playable island is every cell within MAP_RADIUS rings of the keep, clipped to MAP_ROWS rows above/below it.
+export const HEX = 0.7;
+export const MAP_RADIUS = 7;
+export const MAP_ROWS = 6;
+
+// Terrain elevation: grass hexes can be raised up to MAX_ELEV steps. Towers on high ground see further.
 export const MAX_ELEV = 2;
-export const ELEV_STEP = 0.55;          // world height of one step
+export const ELEV_STEP = 0.4;           // world height of one step
 export const ELEV_RANGE_BONUS = 0.15;   // +15% tower range per step
 
-// Ground route in tile coordinates (col,row). Starts at the portal, ends at the keep.
-export const WAYPOINTS = [
-  [-3, 2], [4, 2], [4, 9], [8, 9], [8, 3], [12, 3], [12, 10], [16, 10], [16, 5], [21, 5],
+// The ground road is a rounded hexagonal spiral: in from the portal ledge on the west, one lap of the
+// ring 5 hexes out, a hop inward, then a short run to the keep at the centre. See hex.js `turtle`.
+export const ROUTE = turtle([-9, 0], 0, 'F4 L F5 R F5 R F5 R F5 R F5 R F3 R F2 R F2');
+export const PORTAL_CELL = ROUTE[0];
+export const KEEP_CELL = [0, 0];
+// Flyers ignore the road and swoop over the island in a loose, shrinking spiral (world x,z).
+export const FLY_POINTS = [
+  [-10.9, 0], [-7, -1.8], [-2.2, -4.8], [3.8, -4.2], [6, -0.3], [3.5, 3.6], [-1.4, 3.3], [0.9, 0.3],
 ];
-// Flyers take a looser, more direct route through the middle of the island.
-export const FLY_WAYPOINTS = [
-  [-3, 2], [3, 5.5], [7, 6], [10, 6.8], [14, 6.5], [18, 5.5], [21, 5],
-];
-export const PORTAL_TILE = [-3, 2];
-export const KEEP_TILE = [22, 5];
 
 export const TOWERS = {
   archer: {

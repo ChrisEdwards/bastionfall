@@ -65,11 +65,12 @@ function pivot(parent, x, y, z) {
 
 // ---------- towers ----------
 function plinth(g, L, tint = '#8a8d98') {
-  put(g, geo('cyl', 0.5, 0.57, 0.2, 10), M(tint, T('brick', 1.8)), 0, 0.1, 0);
-  put(g, geo('cyl', 0.47, 0.5, 0.05, 10), L >= 2 ? metal('#e0b84c') : M('#6b6e78', T('metal', 2)), 0, 0.225, 0);
+  // hexagonal, to sit on a hex tile (6 radial segments put a vertex toward -z, like the tiles)
+  put(g, geo('cyl', 0.54, 0.62, 0.2, 6), M(tint, T('brick', 1.8)), 0, 0.1, 0);
+  put(g, geo('cyl', 0.5, 0.54, 0.05, 6), L >= 2 ? metal('#e0b84c') : M('#6b6e78', T('metal', 2)), 0, 0.225, 0);
 }
 function bling(g, L, topY, color, fx) {
-  if (L >= 2) put(g, geo('torus', 0.5, 0.03, 20), metal('#f0c85a'), 0, 0.2, 0, Math.PI / 2);
+  if (L >= 2) put(g, geo('torus', 0.56, 0.03, 6), metal('#f0c85a'), 0, 0.2, 0, Math.PI / 2, 0, Math.PI / 6);
   if (L >= 3) {
     const gem = put(g, geo('oct', 0.11), G(color, 2.2), 0, topY, 0);
     gem.scale.y = 1.5;
@@ -154,7 +155,7 @@ const TOWER_BUILDERS = {
     }
     fx.spin = head;
     muzzle.position.set(0, 0, 0);
-    if (L >= 2) put(g, geo('torus', 0.5, 0.03, 20), metal('#f0c85a'), 0, 0.2, 0, Math.PI / 2);
+    if (L >= 2) put(g, geo('torus', 0.56, 0.03, 6), metal('#f0c85a'), 0, 0.2, 0, Math.PI / 2, 0, Math.PI / 6);
   },
 
   tesla(g, head, muzzle, L, fx) {
@@ -180,7 +181,7 @@ const TOWER_BUILDERS = {
     }
     fx.spin = head;
     muzzle.position.set(0, 0.08, 0);
-    if (L >= 3) put(g, geo('torus', 0.5, 0.03, 20), metal('#f0c85a'), 0, 0.2, 0, Math.PI / 2);
+    if (L >= 3) put(g, geo('torus', 0.56, 0.03, 6), metal('#f0c85a'), 0, 0.2, 0, Math.PI / 2, 0, Math.PI / 6);
   },
 
   ballista(g, head, muzzle, L, fx) {

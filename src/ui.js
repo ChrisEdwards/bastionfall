@@ -15,7 +15,7 @@ function statRows(type, lvl, elev = 0) {
   rows.push(['DPS', Math.round(dps), 'dps']);
   switch (type) {
     case 'archer': if (s.shots > 1) rows.push(['Special', 'Twin bows']); break;
-    case 'cannon': rows.push(['Splash', s.splash.toFixed(2) + ' tiles']); break;
+    case 'cannon': rows.push(['Splash', (s.splash / 1.21).toFixed(1) + ' hexes']); break;
     case 'frost': rows.push(['Slow', Math.round(s.slow * 100) + '% for ' + s.dur + 's']); break;
     case 'tesla': rows.push(['Chains', s.chains + ' targets']); break;
     case 'ballista': rows.push(['Crit', Math.round(s.crit * 100) + '% (×2.5)']); rows.push(['Special', 'Pierces armor & lines']); break;

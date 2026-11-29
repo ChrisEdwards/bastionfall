@@ -5,10 +5,11 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
-  GRID_W, GRID_H, MAX_WAVES, START_GOLD, START_LIVES, SELL_RATIO, WAYPOINTS, FLY_WAYPOINTS,
-  TOWERS, ENEMIES, hpScale, makeWave, ELEV_STEP, ELEV_RANGE_BONUS,
+  HEX, MAX_WAVES, START_GOLD, START_LIVES, SELL_RATIO,
+  TOWERS, ENEMIES, hpScale, makeWave, ELEV_RANGE_BONUS,
 } from './config.js';
-import { Path, tileToWorld, worldToTile } from './path.js';
+import { vertexAngle } from './hex.js';
+import { buildRoadPath, buildFlyPath, cellToWorld, worldToCell } from './path.js';
 import { createWorld } from './world.js';
 import { buildTower, buildEnemy, animateEnemy, renderThumbnails, geo, M, G, put } from './models.js';
 import { FX } from './fx.js';
@@ -22,15 +23,16 @@ const AIMERS = new Set(['archer', 'cannon', 'ballista']);
 const METEOR_CD = 40;
 const SPEEDS = [1, 2, 3];
 const BASE_FOV = 42;
-const HOME_POS = new THREE.Vector3(0, 17, 15);
-const HOME_TARGET = new THREE.Vector3(0, 0, 0.3);
+// the target sits south of the island centre so the map rides above the build bar
+const HOME_POS = new THREE.Vector3(0, 17, 17.2);
+const HOME_TARGET = new THREE.Vector3(0, 0, 2.2);
 const COMBO_TIERS = [
   [5, 'ON FIRE'], [10, 'UNSTOPPABLE'], [20, 'RAMPAGE'], [35, 'GODLIKE'], [50, 'LEGENDARY'], [80, 'MYTHIC'],
 ];
 const WHITE = new THREE.Color('#ffffff');
 const ZAP_BLUE = new THREE.Color('#8fb4ff');
 const CHAIN_HOP = 0.07;    // seconds between lightning jumps
-const CHAIN_REACH = 2.0;   // max jump distance in tiles
+const CHAIN_REACH = 2.0;   // max lightning jump distance (world units, a bit under two hexes)
 const easeOutBack = (x) => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2); };
 const easeInOut = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
 
@@ -69,7 +71,7 @@ export class Game {
     this.camera.position.copy(HOME_POS);
     this.controls = new OrbitControls(this.camera, this.canvas);
     const ct = this.controls;
-    ct.target.set(0, 0, 0.3);
+    ct.target.copy(HOME_TARGET);
     ct.enableDamping = true;
     ct.dampingFactor = 0.09;
     ct.minDistance = 8;
@@ -113,8 +115,8 @@ export class Game {
     };
     this.beatPulse = 0;
     this.calmT = 0;
-    this.groundPath = new Path(WAYPOINTS);
-    this.flyPath = new Path(FLY_WAYPOINTS);
+    this.groundPath = buildRoadPath();
+    this.flyPath = buildFlyPath();
 
     this.initCursorVisuals();
 
@@ -196,18 +198,29 @@ export class Game {
 
   initCursorVisuals() {
     const s = this.scene;
-    // tile highlight
+    // hex highlight: translucent fill + a thick glowing rim
     this.tileHi = new THREE.Group();
     const fillMat = new THREE.MeshBasicMaterial({ color: '#46ff8a', transparent: true, opacity: 0.32, depthWrite: false, toneMapped: false });
-    const fill = new THREE.Mesh(new THREE.PlaneGeometry(0.96, 0.96).rotateX(-Math.PI / 2), fillMat);
-    const edgeMat = new THREE.LineBasicMaterial({ color: '#9affc0', toneMapped: false });
-    const edge = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.PlaneGeometry(0.96, 0.96).rotateX(-Math.PI / 2)), edgeMat);
+    const edgeMat = new THREE.MeshBasicMaterial({ color: '#9affc0', transparent: true, opacity: 0.95, depthWrite: false, toneMapped: false });
+    const fill = new THREE.Mesh(new THREE.CircleGeometry(HEX * 0.93, 6, Math.PI / 2).rotateX(-Math.PI / 2), fillMat);
+    const edge = new THREE.Mesh(new THREE.RingGeometry(HEX * 0.86, HEX * 0.96, 6, 1, Math.PI / 2).rotateX(-Math.PI / 2), edgeMat);
+    edge.position.y = 0.004;
     this.tileHi.add(fill, edge);
     this.tileHi.position.y = 0.03;
     this.tileHi.visible = false;
     this.tileHiFill = fillMat;
     this.tileHiEdge = edgeMat;
     s.add(this.tileHi);
+
+    // faint hex outlines over every buildable cell while a tower is picked
+    const buildCells = this.world.buildable();
+    this.gridCells = buildCells;
+    this.gridMat = new THREE.MeshBasicMaterial({ color: '#9affc0', transparent: true, opacity: 0, depthWrite: false, toneMapped: false });
+    this.buildGrid = new THREE.InstancedMesh(new THREE.RingGeometry(HEX * 0.9, HEX * 0.95, 6, 1, Math.PI / 2).rotateX(-Math.PI / 2), this.gridMat, Math.max(1, buildCells.length));
+    this.buildGrid.frustumCulled = false;
+    this.buildGrid.visible = false;
+    this.buildGrid.renderOrder = 2;
+    s.add(this.buildGrid);
 
     // range indicator
     this.rangeVis = new THREE.Group();
@@ -225,12 +238,11 @@ export class Game {
     this.ghosts = {};
     this.ghost = null;
 
-    // selection marker
-    this.selMarker = new THREE.Mesh(
-      new THREE.RingGeometry(0.5, 0.58, 4, 1).rotateX(-Math.PI / 2),
-      new THREE.MeshBasicMaterial({ color: '#ffe27a', transparent: true, opacity: 0.95, toneMapped: false, depthWrite: false }),
-    );
-    this.selMarker.rotation.y = Math.PI / 4;
+    // selection marker: a steady hex rim with a slowly turning hex inside it
+    this.selMarker = new THREE.Group();
+    const selMat = new THREE.MeshBasicMaterial({ color: '#ffe27a', transparent: true, opacity: 0.95, toneMapped: false, depthWrite: false });
+    this.selSpin = new THREE.Mesh(new THREE.RingGeometry(HEX * 0.7, HEX * 0.77, 6, 1, Math.PI / 2).rotateX(-Math.PI / 2), selMat);
+    this.selMarker.add(new THREE.Mesh(new THREE.RingGeometry(HEX * 0.88, HEX * 0.97, 6, 1, Math.PI / 2).rotateX(-Math.PI / 2), selMat), this.selSpin);
     this.selMarker.visible = false;
     this.selMarker.position.y = 0.04;
     s.add(this.selMarker);
@@ -312,6 +324,7 @@ export class Game {
     this.dying = [];
     this.spawnQueue = [];
     this.towerAt = new Map();
+    this.updateBuildGrid?.();
     this.gold = START_GOLD;
     this.lives = START_LIVES;
     this.waveNo = 0;
@@ -345,7 +358,7 @@ export class Game {
     this.startIntro();
     this.audio.play('whoosh');
     this.post.flash('#ffffff', 0.9, 1.6);
-    this.ui.toast('Pick a tower below, then click a green tile to build.', 'hint', 5200);
+    this.ui.toast('Pick a tower below, then click a green hex to build.', 'hint', 5200);
     setTimeout(() => {
       if (this.state === 'playing' && this.waveNo === 0) this.ui.toast('Press SPACE (or the button) to send the first wave.', 'hint', 5200);
     }, 6000);
@@ -742,17 +755,30 @@ export class Game {
   }
 
   // ---------- towers ----------
-  tileKey(c, r) { return c + ',' + r; }
+  tileKey(q, r) { return q + ',' + r; }
 
-  canPlace(c, r) {
-    return this.world.canBuild(c, r) && !this.towerAt.has(this.tileKey(c, r));
+  canPlace(q, r) {
+    return this.world.canBuild(q, r) && !this.towerAt.has(this.tileKey(q, r));
+  }
+
+  // the build-mode overlay shows only the free hexes
+  updateBuildGrid() {
+    if (!this.buildGrid) return;
+    const m = new THREE.Matrix4();
+    this.gridCells.forEach((c, i) => {
+      const free = !this.towerAt.has(this.tileKey(c.q, c.r));
+      m.makeScale(free ? 1 : 0.0001, 1, free ? 1 : 0.0001).setPosition(c.x, c.top + 0.035, c.z);
+      this.buildGrid.setMatrixAt(i, m);
+    });
+    this.buildGrid.count = this.gridCells.length;
+    this.buildGrid.instanceMatrix.needsUpdate = true;
   }
 
   statsOf(t) { return TOWERS[t.type].levels[t.level - 1]; }
 
-  placeTower(type, c, r) {
+  placeTower(type, q, r) {
     const def = TOWERS[type];
-    if (!this.canPlace(c, r)) { this.audio.play('deny'); return false; }
+    if (!this.canPlace(q, r)) { this.audio.play('deny'); return false; }
     if (this.gold < def.cost) {
       this.audio.play('deny');
       this.ui.toast('Not enough gold', 'warn', 1200);
@@ -760,14 +786,14 @@ export class Game {
       return false;
     }
     this.gold -= def.cost;
-    const w = tileToWorld(c, r);
-    const elev = this.world.elevOf(c, r);
-    const y = elev * ELEV_STEP;
+    const w = cellToWorld(q, r);
+    const elev = this.world.elevOf(q, r);
+    const y = this.world.heightOf(q, r);
     const model = buildTower(type, 1);
     model.group.position.set(w.x, y + 7, w.z);
     this.scene.add(model.group);
     const t = {
-      id: this.nextId++, type, level: 1, c, r, elev, pos: new THREE.Vector3(w.x, y, w.z),
+      id: this.nextId++, type, level: 1, q, r, elev, pos: new THREE.Vector3(w.x, y, w.z),
       ...model, cd: 0.2 + Math.random() * 0.2, yaw: 0, mode: 'first', invested: def.cost,
       recoil: 0, headBase: model.head.position.clone(),
       landed: false, dropY: 7, dropV: 0, sq: 0, sqv: 0, armT: 0.15,
@@ -775,7 +801,8 @@ export class Game {
     t.yaw = Math.random() * Math.PI * 2;
     model.head.rotation.y = t.yaw;
     this.towers.push(t);
-    this.towerAt.set(this.tileKey(c, r), t);
+    this.towerAt.set(this.tileKey(q, r), t);
+    this.updateBuildGrid();
     // drop-in telegraph: a landing mark that tightens as the tower falls
     this.fx.disc(this.tmpV.set(w.x, 0, w.z), { color: def.accent, radius: 0.75, life: 0.32, opacity: 0.55, base: y });
     this.audio.play('whoosh');
@@ -867,7 +894,8 @@ export class Game {
     this.addGold(refund);
     this.scene.remove(t.group);
     this.towers.splice(this.towers.indexOf(t), 1);
-    this.towerAt.delete(this.tileKey(t.c, t.r));
+    this.towerAt.delete(this.tileKey(t.q, t.r));
+    this.updateBuildGrid();
     this.fx.text(this.tmpV.set(t.pos.x, t.pos.y + 1.2, t.pos.z), '+' + refund, 'gold');
     this.fx.burst(this.tmpV.set(t.pos.x, t.pos.y + 0.4, t.pos.z), { color: '#d8c8a0', count: 16, speed: 2.8, life: 0.5, size: 0.11, gravity: 6 });
     this.fx.gib(this.tmpV.set(t.pos.x, t.pos.y + 0.6, t.pos.z), { color: '#b0a28c', count: 10, speed: 3, size: 0.1, life: 1.1 });
@@ -1692,19 +1720,19 @@ export class Game {
     this.hoverTile = null;
     if (this.pointerValid) {
       this.raycaster.setFromCamera(this.mouse, this.camera);
-      // intersect the ground, then re-intersect at the height of the tile found (hills shift the hit)
+      // intersect the ground, then re-intersect at the height of the hex found (hills shift the hit)
       this.plane.constant = 0;
       let hit = this.raycaster.ray.intersectPlane(this.plane, this.hoverWorld);
       for (let i = 0; hit && i < 3; i++) {
-        const [c, r] = worldToTile(this.hoverWorld.x, this.hoverWorld.z);
-        const y = this.world.inGrid(c, r) ? this.world.heightOf(c, r) : 0;
+        const [q, r] = worldToCell(this.hoverWorld.x, this.hoverWorld.z);
+        const y = this.world.heightOf(q, r);
         if (Math.abs(y + this.plane.constant) < 1e-4) break;
         this.plane.constant = -y;
         hit = this.raycaster.ray.intersectPlane(this.plane, this.hoverWorld) || hit;
       }
       if (hit) {
-        const [c, r] = worldToTile(this.hoverWorld.x, this.hoverWorld.z);
-        if (c >= -2 && r >= -2 && c < GRID_W + 2 && r < GRID_H + 2) this.hoverTile = [c, r];
+        const [q, r] = worldToCell(this.hoverWorld.x, this.hoverWorld.z);
+        if (this.world.cellAt(q, r)) this.hoverTile = [q, r];
       }
       this.plane.constant = 0;
     }
@@ -1726,14 +1754,14 @@ export class Game {
     this.canvas.style.cursor = this.buildType ? 'copy' : 'default';
 
     if (h && this.world.inGrid(h[0], h[1])) {
-      const [c, r] = h;
-      const w = tileToWorld(c, r);
-      const existing = this.towerAt.get(this.tileKey(c, r));
+      const [q, r] = h;
+      const w = cellToWorld(q, r);
+      const existing = this.towerAt.get(this.tileKey(q, r));
       if (this.buildType) {
-        const ok = this.canPlace(c, r);
+        const ok = this.canPlace(q, r);
         const def = TOWERS[this.buildType];
         const afford = this.gold >= def.cost;
-        const hy = this.world.heightOf(c, r);
+        const hy = this.world.heightOf(q, r);
         this.tileHi.position.set(w.x, hy + 0.03, w.z);
         this.tileHi.visible = true;
         const col = ok && afford ? '#46ff8a' : ok ? '#ffcf4a' : '#ff4a4a';
@@ -1746,7 +1774,7 @@ export class Game {
           g.visible = true;
           this.tintGhost(g, afford);
         }
-        this.showRange(w.x, w.z, def.levels[0].range * (1 + ELEV_RANGE_BONUS * this.world.elevOf(c, r)), ok ? def.accent : '#ff4a4a', hy);
+        this.showRange(w.x, w.z, def.levels[0].range * (1 + ELEV_RANGE_BONUS * this.world.elevOf(q, r)), ok ? def.accent : '#ff4a4a', hy);
         rangeShown = true;
       } else if (existing) {
         this.showRange(existing.pos.x, existing.pos.z, this.rangeOf(existing), TOWERS[existing.type].accent, existing.pos.y);
@@ -1906,7 +1934,7 @@ export class Game {
     }
     // clamp pan
     const t = this.controls.target;
-    const cx = Math.max(-7, Math.min(7, t.x)), cz = Math.max(-5, Math.min(5, t.z));
+    const cx = Math.max(-6, Math.min(6, t.x)), cz = Math.max(-3, Math.min(6, t.z));
     if (cx !== t.x || cz !== t.z) {
       const dx = cx - t.x, dz = cz - t.z;
       t.x = cx; t.z = cz;
@@ -1987,7 +2015,7 @@ export class Game {
       this.fx.glow(this.world.portalPos, { color: '#e6c8ff', color2: '#8a4cff', count: 1, speed: 0.6, life: 1.2, size: 0.3, size2: 0, spread: 1.4, gravity: -0.2, alpha: 0.7 });
     }
     // keep chimney embers / glow
-    if (Math.random() < dt * 3) this.fx.glow(this.tmpV.set(this.world.keepPos.x + 0.4, 2.5, this.world.keepPos.z), { color: '#ffe0a0', color2: '#ff8a3d', speed: 0.3, life: 1.4, size: 0.12, size2: 0, gravity: -0.4, alpha: 0.7 });
+    if (Math.random() < dt * 3) this.fx.glow(this.tmpV.copy(this.world.keepTop), { color: '#ffe0a0', color2: '#ff8a3d', speed: 0.3, life: 1.4, size: 0.12, size2: 0, gravity: -0.4, alpha: 0.7 });
 
     // health bars & billboarding
     const q = this.camera.quaternion;
@@ -2010,9 +2038,12 @@ export class Game {
     if (this.selMarker.visible) {
       const s = 1 + Math.sin(this.realTime * 4) * 0.06;
       this.selMarker.scale.set(s, 1, s);
-      this.selMarker.rotation.y += dt * 0.8;
+      this.selSpin.rotation.y += dt * 0.8;
     }
     if (this.tileHi.visible) this.tileHiFill.opacity = 0.26 + Math.sin(this.realTime * 7) * 0.08;
+    const gridTarget = this.buildType && this.state === 'playing' ? 0.2 + Math.sin(this.realTime * 3) * 0.05 : 0;
+    this.gridMat.opacity += (gridTarget - this.gridMat.opacity) * (1 - Math.exp(-dt * 10));
+    this.buildGrid.visible = this.gridMat.opacity > 0.01;
     if (this.rangeVis.visible) this.rangeMats[0].opacity = 0.75 + Math.sin(this.realTime * 3.2) * 0.15;
     for (const g of Object.values(this.ghosts)) if (g.visible) g.position.y = (g.userData.baseY || 0) + 0.06 + Math.sin(this.realTime * 4) * 0.04;
 
