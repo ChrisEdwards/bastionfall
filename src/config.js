@@ -1,5 +1,5 @@
 // Static game data: map, towers, enemies, waves.
-import { turtle } from './hex.js';
+import { traceRoute } from './hex.js';
 
 export const MAX_WAVES = 30;
 export const START_GOLD = 240;
@@ -17,15 +17,27 @@ export const MAX_ELEV = 2;
 export const ELEV_STEP = 0.4;           // world height of one step
 export const ELEV_RANGE_BONUS = 0.15;   // +15% tower range per step
 
-// The ground road is a rounded hexagonal spiral: in from the portal ledge on the west, one lap of the
-// ring 5 hexes out, a hop inward, then a short run to the keep at the centre. See hex.js `turtle`.
-export const ROUTE = turtle([-9, 0], 0, 'F4 L F5 R F5 R F5 R F5 R F5 R F3 R F2 R F2');
+// The ground road is a winding river: flat out of the portal ledge on the west, four sweeping bends across the
+// island, then flat again into the keep on the east edge. It is a damped sine traced onto the hex grid.
+const X_PORTAL = -10.9, X_KEEP = 8.2;
+const wave = (amp, period, lead, step) => {
+  const pts = [];
+  for (let x = X_PORTAL; x <= X_KEEP + 1e-6; x += step) {
+    const u = x - X_PORTAL;
+    const env = Math.min(1, Math.max(0, (u - lead) / 2.6), (X_KEEP - x) / 3.2);
+    pts.push([x, amp * env * Math.sin((2 * Math.PI * u) / period)]);
+  }
+  return pts;
+};
+export const KEEP_CELL = [7, 0];
+export const ROUTE = traceRoute(wave(-5.6, 8.8, 2.2, 0.05), HEX).filter(([q, r]) => q !== KEEP_CELL[0] || r !== KEEP_CELL[1]);
 export const PORTAL_CELL = ROUTE[0];
-export const KEEP_CELL = [0, 0];
-// Flyers ignore the road and swoop over the island in a loose, shrinking spiral (world x,z).
-export const FLY_POINTS = [
-  [-10.9, 0], [-7, -1.8], [-2.2, -4.8], [3.8, -4.2], [6, -0.3], [3.5, 3.6], [-1.4, 3.3], [0.9, 0.3],
-];
+// Enemy speed is scaled by road length against these reference lengths (the original map's), so a shorter
+// road does not mean a harder game.
+export const REF_ROAD_LENGTH = 49;
+export const REF_FLY_LENGTH = 25;
+// Flyers ignore the road and swoop over the island on a lazier, shallower wave (world x,z).
+export const FLY_POINTS = wave(3.6, 11, 1.5, 2.4);
 
 export const TOWERS = {
   archer: {

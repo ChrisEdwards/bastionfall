@@ -26,7 +26,7 @@ Hit-stop and slow-mo, camera shake/FOV punch, a screen pass (chromatic aberratio
 
 ## Look
 
-A hex-tiled island: 153 playable pointy-top hexes plus a ragged mossy rim, each a beveled prism with baked edge occlusion. The road is a rounded hexagonal spiral: in from the portal ledge, one lap around the island, then a hop inward to the keep at the centre (enemies follow a Bezier through each road hex). Picking a tower outlines every free hex.
+A hex-tiled island: 153 playable pointy-top hexes plus a ragged mossy rim, each a beveled prism with baked edge occlusion. The road is a winding river of four sweeping bends from the portal ledge in the west to the keep on the east edge (enemies follow a Bezier through each road hex). Picking a tower outlines every free hex.
 
 Everything is procedural, no image files: tileable albedo+height textures (grass, cobble, brick, wood, brushed metal, strata rock, scales, fur, shingles, ice, cracked magma) wrapped on any mesh by a triplanar bump-mapped shader (`textures.js`). A shader sky dome with sun, stars, aurora and clouds, a cloud sea, swaying grass, birds, petals, a waterfall, and a day-to-night mood that advances with the wave number (crimson on boss waves, dawn on victory, embers on defeat).
 

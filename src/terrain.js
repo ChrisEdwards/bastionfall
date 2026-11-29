@@ -1,7 +1,7 @@
 // The hex island's ground: which cells exist, beveled hex-prism tiles merged into three meshes
 // (grass, cobble road, mossy rim) with baked ambient occlusion, and the rocky underbelly that follows the outline.
 import * as THREE from 'three';
-import { HEX, ELEV_STEP, ROUTE, PORTAL_CELL } from './config.js';
+import { HEX, ELEV_STEP, ROUTE, PORTAL_CELL, KEEP_CELL } from './config.js';
 import { DIRS, EDGE_DIR, vertexAngle, cellKey, hexDist } from './hex.js';
 import { cellToWorld, innerCells, isInner, routeSet, buildElevation } from './path.js';
 import { tex, triMat } from './textures.js';
@@ -51,7 +51,7 @@ export function generateCells() {
   }
   // ragged mossy rim: 1-3 cells thick; the portal gets a rounded ledge and the road's shoulders are always kept
   const forced = (q, r) => {
-    if (hexDist(q, r, PORTAL_CELL[0], PORTAL_CELL[1]) <= 2) return true;
+    if (hexDist(q, r, PORTAL_CELL[0], PORTAL_CELL[1]) <= 2 || hexDist(q, r, KEEP_CELL[0], KEEP_CELL[1]) <= 2) return true;
     for (const [pq, pr] of ROUTE) if (!isInner(pq, pr) && hexDist(q, r, pq, pr) <= 1) return true;
     return false;
   };

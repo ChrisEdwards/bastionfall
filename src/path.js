@@ -66,7 +66,7 @@ export function buildRoadPath() { return new Path(buildRoadPoints()); }
 // Flyers: a centripetal Catmull-Rom through the fly points.
 export function buildFlyPath() {
   const curve = new THREE.CatmullRomCurve3(FLY_POINTS.map(([x, z]) => new THREE.Vector3(x, 0, z)), false, 'centripetal');
-  return new Path(curve.getPoints(160).map((p) => ({ x: p.x, z: p.z })));
+  return new Path(curve.getPoints(200).map((p) => ({ x: p.x, z: p.z })));
 }
 
 export const routeSet = () => new Set(ROUTE.map(([q, r]) => cellKey(q, r)));

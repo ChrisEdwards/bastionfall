@@ -43,6 +43,34 @@ export function inHex(x, z, s) {
   return ax <= (SQ3 / 2) * s && az <= s - ax / SQ3;
 }
 
+// Cells under a dense world-space polyline, as a clean chain: neighbours only, gaps bridged with hex lines,
+// and a cell dropped when its two neighbours already touch (so the road never doubles back on itself).
+export function traceRoute(points, size) {
+  const cells = [];
+  const last = () => cells[cells.length - 1];
+  for (const [x, z] of points) {
+    const c = worldToAxial(x, z, size) .map((v) => v + 0);
+    if (!cells.length) { cells.push(c); continue; }
+    const n = hexDist(last()[0], last()[1], c[0], c[1]);
+    if (n === 0) continue;
+    const [aq, ar] = last();
+    for (let i = 1; i <= n; i++) {
+      const t = i / n, fq = aq + (c[0] - aq) * t, fr = ar + (c[1] - ar) * t, fs = -fq - fr;
+      let q = Math.round(fq), r = Math.round(fr);
+      const s = Math.round(fs), dq = Math.abs(q - fq), dr = Math.abs(r - fr), ds = Math.abs(s - fs);
+      if (dq > dr && dq > ds) q = -r - s; else if (dr > ds) r = -q - s;
+      cells.push([q + 0, r + 0]);
+    }
+  }
+  for (let again = true; again;) {
+    again = false;
+    for (let i = 1; i < cells.length - 1; i++) {
+      if (hexDist(cells[i - 1][0], cells[i - 1][1], cells[i + 1][0], cells[i + 1][1]) <= 1) { cells.splice(i, 1); again = true; break; }
+    }
+  }
+  return cells;
+}
+
 // Turtle walk over cells: "F3" moves 3 cells forward, "L"/"L2" turns left 60°/120°, "R" turns right.
 // Returns every visited cell (start included) as [q, r].
 export function turtle(start, dir, program) {

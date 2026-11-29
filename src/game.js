@@ -5,7 +5,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
-  HEX, MAX_WAVES, START_GOLD, START_LIVES, SELL_RATIO,
+  HEX, MAX_WAVES, START_GOLD, START_LIVES, SELL_RATIO, REF_ROAD_LENGTH, REF_FLY_LENGTH,
   TOWERS, ENEMIES, hpScale, makeWave, ELEV_RANGE_BONUS,
 } from './config.js';
 import { vertexAngle } from './hex.js';
@@ -550,7 +550,7 @@ export class Game {
     const e = {
       id: this.nextId++, type, def, alive: true, wave,
       hp: def.hp * scale, maxHp: def.hp * scale,
-      armor: def.armor, speed: def.speed * (1 + Math.min(0.25, wave * 0.005)),
+      armor: def.armor, speed: def.speed * (1 + Math.min(0.25, wave * 0.005)) * Math.max(0.7, path.length / (flying ? REF_FLY_LENGTH : REF_ROAD_LENGTH)),
       reward: Math.round(def.reward * (1 + 0.03 * wave)),
       leak: def.leak, flying, path, dist: 0, slowT: 0, slowF: 0,
       pos: new THREE.Vector3(), vx: 0, vz: 0, yaw: Math.PI / 2, phase: Math.random() * 6,
