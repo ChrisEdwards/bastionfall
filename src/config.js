@@ -7,6 +7,11 @@ export const START_GOLD = 240;
 export const START_LIVES = 20;
 export const SELL_RATIO = 0.7;
 
+// Terrain elevation: grass tiles can be raised up to MAX_ELEV steps. Towers on high ground see further.
+export const MAX_ELEV = 2;
+export const ELEV_STEP = 0.55;          // world height of one step
+export const ELEV_RANGE_BONUS = 0.15;   // +15% tower range per step
+
 // Ground route in tile coordinates (col,row). Starts at the portal, ends at the keep.
 export const WAYPOINTS = [
   [-3, 2], [4, 2], [4, 9], [8, 9], [8, 3], [12, 3], [12, 10], [16, 10], [16, 5], [21, 5],

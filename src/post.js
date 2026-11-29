@@ -15,15 +15,28 @@ const SHADER = {
     uSat: { value: 1.08 },
     uGrain: { value: 0.025 },
     uCenter: { value: new THREE.Vector2(0.5, 0.5) },
+    uTilt: { value: 0.7 },
+    uRipple: { value: new THREE.Vector4(0.5, 0.5, 0, 0) },
+    uAspect: { value: 1.6 },
+    uBeat: { value: 0 },
   },
   vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
   fragmentShader: `
-    uniform sampler2D tDiffuse; uniform float uTime, uAberr, uBlur, uVig, uDamage, uSat, uGrain;
+    uniform sampler2D tDiffuse; uniform float uTime, uAberr, uBlur, uVig, uDamage, uSat, uGrain, uTilt, uAspect, uBeat;
+    uniform vec4 uRipple;
     uniform vec4 uFlash; uniform vec3 uTint; uniform vec2 uCenter;
     varying vec2 vUv;
     float hash(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233))) * 43758.5453); }
     void main(){
-      vec2 d = vUv - uCenter;
+      vec2 uv0 = vUv;
+      // shockwave ripple: a refracting ring that expands from the impact
+      if (uRipple.w > 0.0005) {
+        vec2 rd = (vUv - uRipple.xy) * vec2(uAspect, 1.0);
+        float rr = length(rd);
+        float ring = exp(-pow((rr - uRipple.z) / 0.06, 2.0));
+        uv0 += normalize(rd + 1e-5) * ring * uRipple.w * vec2(1.0 / uAspect, 1.0);
+      }
+      vec2 d = uv0 - uCenter;
       float r2 = dot(d, d);
       // chromatic aberration grows toward the edges
       vec2 ab = d * (uAberr * (0.4 + r2 * 3.0));
@@ -37,8 +50,19 @@ const SHADER = {
         }
         col = acc / 7.0;
       } else {
-        col = vec3(texture2D(tDiffuse, vUv + ab).r, texture2D(tDiffuse, vUv).g, texture2D(tDiffuse, vUv - ab).b);
+        col = vec3(texture2D(tDiffuse, uv0 + ab).r, texture2D(tDiffuse, uv0).g, texture2D(tDiffuse, uv0 - ab).b);
       }
+      // tilt-shift: blur toward the top and bottom edges for a miniature-diorama look
+      float tb = smoothstep(0.2, 0.55, abs(vUv.y - 0.5)) * uTilt;
+      if (tb > 0.01) {
+        vec3 acc = col; float rad = tb * 0.0075;
+        for (int i = 0; i < 8; i++) {
+          float a = float(i) * 2.39996; float r = sqrt((float(i) + 0.5) / 8.0) * rad;
+          acc += texture2D(tDiffuse, uv0 + vec2(cos(a) / uAspect, sin(a)) * r).rgb;
+        }
+        col = acc / 9.0;
+      }
+      col *= 1.0 + uBeat * 0.05;
       col *= uTint;
       float l = dot(col, vec3(0.299, 0.587, 0.114));
       col = mix(vec3(l), col, uSat);
@@ -67,6 +91,13 @@ export class PostFX {
     this.satTarget = 1.08;
     this.danger = 0; // 0..1 persistent low-health pulse
     this.t = 0;
+    this.rip = { x: 0.5, y: 0.5, t: 99, str: 0 };
+    this.beat = 0;
+  }
+
+  // expanding refraction ring from a screen-space point (uv 0..1)
+  shockwave(x = 0.5, y = 0.5, str = 0.03) {
+    this.rip.x = x; this.rip.y = y; this.rip.t = 0; this.rip.str = str;
   }
 
   kick({ aberr = 0, blur = 0, center = null } = {}) {
@@ -108,5 +139,10 @@ export class PostFX {
     u.uFlash.value.w = this.flashA;
     u.uTint.value.copy(this.tint);
     u.uSat.value = this.sat;
+    this.rip.t += dt;
+    const rk = Math.min(1, this.rip.t / 1.1);
+    u.uRipple.value.set(this.rip.x, this.rip.y, this.rip.t * 0.9, this.rip.str * (1 - rk) * (1 - rk));
+    u.uAspect.value = window.innerWidth / window.innerHeight;
+    u.uBeat.value = this.beat;
   }
 }

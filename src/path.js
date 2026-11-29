@@ -1,4 +1,4 @@
-import { GRID_W, GRID_H } from './config.js';
+import { GRID_W, GRID_H, MAX_ELEV, PORTAL_TILE, KEEP_TILE, mulberry32 } from './config.js';
 
 export function tileToWorld(col, row, out = { x: 0, y: 0, z: 0 }) {
   out.x = col - GRID_W / 2 + 0.5;
@@ -53,4 +53,23 @@ export function rasterize(tilePoints) {
     }
   }
   return set;
+}
+
+// Elevation level (0..MAX_ELEV) per grid tile: seeded hills, flat on the path and around portal/keep.
+export function buildElevation(pathSet) {
+  const rnd = mulberry32(5150);
+  const hills = [];
+  for (let i = 0; i < 9; i++) hills.push({ c: 1 + rnd() * (GRID_W - 2), r: rnd() * GRID_H, rad: 2.4 + rnd() * 2.0, p: rnd() < 0.5 ? 3.2 : 1.7 });
+  const out = new Map();
+  for (let r = 0; r < GRID_H; r++) {
+    for (let c = 0; c < GRID_W; c++) {
+      if (pathSet.has(c + ',' + r)) continue;
+      if (Math.hypot(c - PORTAL_TILE[0], r - PORTAL_TILE[1]) < 3.5 || Math.hypot(c - KEEP_TILE[0], r - KEEP_TILE[1]) < 3.5) continue;
+      let f = 0;
+      for (const h of hills) f = Math.max(f, h.p * (1 - Math.hypot(c + 0.5 - h.c, r + 0.5 - h.r) / h.rad));
+      const lv = Math.min(MAX_ELEV, Math.floor(f));
+      if (lv > 0) out.set(c + ',' + r, lv);
+    }
+  }
+  return out;
 }

@@ -6,7 +6,7 @@ const MAX_P = 2600;
 const MAX_GLOW = 5000;
 const MAX_SMOKE = 1400;
 const MAX_GIBS = 520;
-const MAX_DECALS = 26;
+const MAX_DECALS = 60;
 const LIGHTS = 3;
 
 const rnd = Math.random;
@@ -157,6 +157,30 @@ function scorchTexture() {
   return t;
 }
 
+// irregular ichor splat with satellite droplets; tinted per enemy via material colour
+function splatTexture() {
+  const s = 128;
+  const c = document.createElement('canvas');
+  c.width = c.height = s;
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff';
+  x.beginPath();
+  for (let i = 0; i <= 28; i++) {
+    const a = (i / 28) * Math.PI * 2, r = s * (0.17 + rnd() * 0.09 + (i % 4 === 0 ? 0.1 : 0));
+    const px = s / 2 + Math.cos(a) * r, py = s / 2 + Math.sin(a) * r;
+    if (i === 0) x.moveTo(px, py); else x.lineTo(px, py);
+  }
+  x.closePath(); x.fill();
+  for (let i = 0; i < 18; i++) {
+    const a = rnd() * Math.PI * 2, r = s * (0.28 + rnd() * 0.18), rr = 1.5 + rnd() * 5;
+    x.beginPath(); x.arc(s / 2 + Math.cos(a) * r, s / 2 + Math.sin(a) * r, rr, 0, Math.PI * 2); x.fill();
+    x.lineWidth = rr * 0.7; x.strokeStyle = '#fff'; x.beginPath(); x.moveTo(s / 2 + Math.cos(a) * r * 0.55, s / 2 + Math.sin(a) * r * 0.55); x.lineTo(s / 2 + Math.cos(a) * r, s / 2 + Math.sin(a) * r); x.stroke();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
 export class FX {
   constructor(scene, camera, domParent) {
     this.scene = scene;
@@ -212,6 +236,7 @@ export class FX {
     this.domeGeo = new THREE.SphereGeometry(1, 28, 16, 0, Math.PI * 2, 0, Math.PI / 2);
     this.pillarGeo = new THREE.CylinderGeometry(1, 1, 1, 24, 1, true).translate(0, 0.5, 0);
     this.scorchTex = scorchTexture();
+    this.splatTex = splatTexture();
     this.decals = [];
 
     this.timed = [];
@@ -308,10 +333,10 @@ export class FX {
     this.timed.push({ obj, life, t: 0, fn, dispose });
   }
 
-  ring(pos, { color = '#ffffff', radius = 2, life = 0.5, y = 0.06, opacity = 0.9, thick = 1, additive = true } = {}) {
+  ring(pos, { color = '#ffffff', radius = 2, life = 0.5, y = 0.06, base = 0, opacity = 0.9, thick = 1, additive = true } = {}) {
     const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false, toneMapped: false, side: THREE.DoubleSide, blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending });
     const mesh = new THREE.Mesh(this.ringGeo, mat);
-    mesh.position.set(pos.x, y, pos.z);
+    mesh.position.set(pos.x, y + base, pos.z);
     mesh.scale.setScalar(0.1);
     mesh.renderOrder = 12;
     this.addTimed(mesh, life, (k) => {
@@ -322,10 +347,10 @@ export class FX {
     }, () => mat.dispose());
   }
 
-  disc(pos, { color = '#ffffff', radius = 1, life = 0.3, y = 0.07, opacity = 0.8 } = {}) {
+  disc(pos, { color = '#ffffff', radius = 1, life = 0.3, y = 0.07, base = 0, opacity = 0.8 } = {}) {
     const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false, toneMapped: false, blending: THREE.AdditiveBlending });
     const mesh = new THREE.Mesh(this.discGeo, mat);
-    mesh.position.set(pos.x, y, pos.z);
+    mesh.position.set(pos.x, y + base, pos.z);
     mesh.renderOrder = 11;
     this.addTimed(mesh, life, (k) => {
       const e = 1 - Math.pow(1 - k, 2);
@@ -349,10 +374,10 @@ export class FX {
     }, () => mat.dispose());
   }
 
-  pillar(pos, { color = '#ffe27a', radius = 0.5, height = 6, life = 0.6, opacity = 0.8 } = {}) {
+  pillar(pos, { color = '#ffe27a', radius = 0.5, height = 6, life = 0.6, base = 0, opacity = 0.8 } = {}) {
     const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false, toneMapped: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending });
     const mesh = new THREE.Mesh(this.pillarGeo, mat);
-    mesh.position.set(pos.x, 0, pos.z);
+    mesh.position.set(pos.x, base, pos.z);
     mesh.renderOrder = 14;
     this.addTimed(mesh, life, (k) => {
       const w = radius * (1 - k * 0.8);
@@ -416,7 +441,20 @@ export class FX {
     mesh.scale.setScalar(radius);
     mesh.renderOrder = 3;
     this.scene.add(mesh);
-    this.decals.push({ mesh, mat, t: 0, life });
+    this.decals.push({ mesh, mat, t: 0, life, max: 0.55 });
+    while (this.decals.length > MAX_DECALS) this.killDecal(0);
+  }
+
+  // coloured ichor splat on the ground where something died
+  splat(pos, color = '#6fae3f', radius = 0.7, life = 12) {
+    const mat = new THREE.MeshBasicMaterial({ map: this.splatTex, color, transparent: true, depthWrite: false, opacity: 0, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, fog: false });
+    const mesh = new THREE.Mesh(this.discGeo, mat);
+    mesh.position.set(pos.x, 0.012 + this.decals.length * 0.0002, pos.z);
+    mesh.rotation.y = rnd() * 6;
+    mesh.scale.setScalar(radius);
+    mesh.renderOrder = 2;
+    this.scene.add(mesh);
+    this.decals.push({ mesh, mat, t: 0, life, max: 0.78 });
     while (this.decals.length > MAX_DECALS) this.killDecal(0);
   }
 
@@ -582,7 +620,7 @@ export class FX {
     for (let i = this.decals.length - 1; i >= 0; i--) {
       const d = this.decals[i];
       d.t += dt;
-      d.mat.opacity = Math.min(1, d.t * 6) * Math.min(1, (d.life - d.t) / 4) * 0.55;
+      d.mat.opacity = Math.min(1, d.t * 6) * Math.min(1, (d.life - d.t) / 4) * (d.max ?? 0.55);
       if (d.t >= d.life) this.killDecal(i);
     }
     for (const l of this.lights) {

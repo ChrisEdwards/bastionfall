@@ -1,15 +1,15 @@
 // DOM user interface: HUD, build bar, inspector, wave preview, overlays.
-import { TOWERS, ENEMIES, MAX_WAVES, SELL_RATIO, waveSummary } from './config.js';
+import { TOWERS, ENEMIES, MAX_WAVES, SELL_RATIO, ELEV_RANGE_BONUS, waveSummary } from './config.js';
 
 const $ = (id) => document.getElementById(id);
 const MODE_LABEL = { first: 'First', last: 'Last', strong: 'Strongest', close: 'Closest' };
 
-function statRows(type, lvl) {
+function statRows(type, lvl, elev = 0) {
   const s = TOWERS[type].levels[lvl];
   const rows = [
     ['Damage', Math.round(s.dmg), 'dmg'],
     ['Fire rate', s.rate.toFixed(2) + '/s', 'rate'],
-    ['Range', s.range.toFixed(1), 'range'],
+    ['Range', (s.range * (1 + ELEV_RANGE_BONUS * elev)).toFixed(1) + (elev ? ` <em class="hi">▲ +${Math.round(ELEV_RANGE_BONUS * elev * 100)}%</em>` : ''), 'range'],
   ];
   const dps = s.dmg * s.rate * (s.shots || 1);
   rows.push(['DPS', Math.round(dps), 'dps']);
@@ -54,11 +54,42 @@ export class UI {
       const b = e.target.closest && e.target.closest('button');
       if (b && !b.disabled && b !== this.lastHover) { this.lastHover = b; game.audio.play('hover'); }
     });
+    this.startEmbers();
     document.addEventListener('pointerout', (e) => { if (e.target === this.lastHover) this.lastHover = null; });
     document.addEventListener('pointerdown', (e) => {
       const b = e.target.closest && e.target.closest('button');
       if (b) this.ripple(b, e);
     });
+  }
+
+  // rising embers behind the title card
+  startEmbers() {
+    const cv = $('embers'), cx = cv.getContext('2d');
+    const spr = document.createElement('canvas'); spr.width = spr.height = 32;
+    const sg = spr.getContext('2d'), gr = sg.createRadialGradient(16, 16, 0, 16, 16, 16);
+    gr.addColorStop(0, 'rgba(255,240,190,1)'); gr.addColorStop(0.3, 'rgba(255,170,60,.7)'); gr.addColorStop(1, 'rgba(255,90,20,0)');
+    sg.fillStyle = gr; sg.fillRect(0, 0, 32, 32);
+    const mk = (init) => ({ x: Math.random(), y: init ? Math.random() : 1.05, s: 4 + Math.random() * 14, v: 0.03 + Math.random() * 0.07, ph: Math.random() * 6, a: 0.3 + Math.random() * 0.7 });
+    const ps = Array.from({ length: 70 }, () => mk(true));
+    let last = performance.now();
+    const loop = (now) => {
+      requestAnimationFrame(loop);
+      if ($('title').classList.contains('hidden')) return;
+      const dt = Math.min(0.05, (now - last) / 1000); last = now;
+      if (cv.width !== innerWidth || cv.height !== innerHeight) { cv.width = innerWidth; cv.height = innerHeight; }
+      cx.clearRect(0, 0, cv.width, cv.height);
+      cx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < ps.length; i++) {
+        const p = ps[i];
+        p.y -= p.v * dt; p.x += Math.sin(now / 900 + p.ph) * 0.02 * dt;
+        if (p.y < -0.05) ps[i] = mk(false);
+        const fl = 0.6 + 0.4 * Math.sin(now / 160 + p.ph * 9);
+        cx.globalAlpha = p.a * fl * Math.min(1, p.y * 3 + 0.2);
+        const sz = p.s * (0.7 + 0.3 * fl);
+        cx.drawImage(spr, p.x * cv.width - sz, p.y * cv.height - sz, sz * 2, sz * 2);
+      }
+    };
+    requestAnimationFrame(loop);
   }
 
   ripple(btn, e) {
@@ -89,6 +120,7 @@ export class UI {
 
   setCombo(n) {
     const el = $('combo');
+    $('heat').style.opacity = n >= 5 ? Math.min(1, 0.25 + n / 45) : 0;
     if (n < 2) { el.classList.remove('show'); this.comboN = 0; return; }
     $('combo-n').textContent = n;
     el.style.setProperty('--heat', Math.min(1, n / 40));
@@ -246,7 +278,8 @@ export class UI {
     const tip = $('tooltip');
     const rows = statRows(type, 0).map(([k, v]) => `<div class="r"><span>${k}</span><b>${v}</b></div>`).join('');
     tip.innerHTML = `<h4 style="color:${def.accent}">${def.name}</h4><p>${def.blurb}</p>${rows}
-      <p class="sm">${def.air ? 'Targets ground + air' : 'Ground targets only'} · 3 upgrade levels</p>`;
+      <p class="sm">${def.air ? 'Targets ground + air' : 'Ground targets only'} · 3 upgrade levels</p>
+      <p class="sm hi">▲ High ground: +${Math.round(ELEV_RANGE_BONUS * 100)}% range per height step</p>`;
     tip.classList.remove('hidden');
     const r = anchor.getBoundingClientRect();
     tip.style.left = Math.max(8, Math.min(window.innerWidth - 270, r.left + r.width / 2 - 130)) + 'px';
@@ -389,6 +422,7 @@ export class UI {
     } else this.goldShown = g.gold;
     this.setText('v-gold', Math.round(this.goldShown));
     const now = performance.now();
+    if (!this.hintGone && g.audio.ctx) { this.hintGone = true; $('soundhint').classList.add('gone'); }
     if (now - (this.lastTick || 0) < 90) return;
     this.lastTick = now;
     this.refresh();
@@ -399,8 +433,8 @@ export class UI {
     this.inspUp = null;
     if (!t) { box.classList.add('hidden'); return; }
     const def = TOWERS[t.type];
-    const cur = statRows(t.type, t.level - 1);
-    const next = t.level < 3 ? statRows(t.type, t.level) : null;
+    const cur = statRows(t.type, t.level - 1, t.elev);
+    const next = t.level < 3 ? statRows(t.type, t.level, t.elev) : null;
     const rows = cur.map(([k, v], i) => {
       const nv = next && next[i] && next[i][1] !== v ? next[i][1] : null;
       return `<div class="r"><span>${k}</span><b>${v}${nv != null ? ` <em>→ ${nv}</em>` : ''}</b></div>`;

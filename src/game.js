@@ -6,13 +6,14 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
   GRID_W, GRID_H, MAX_WAVES, START_GOLD, START_LIVES, SELL_RATIO, WAYPOINTS, FLY_WAYPOINTS,
-  TOWERS, ENEMIES, hpScale, makeWave,
+  TOWERS, ENEMIES, hpScale, makeWave, ELEV_STEP, ELEV_RANGE_BONUS,
 } from './config.js';
 import { Path, tileToWorld, worldToTile } from './path.js';
 import { createWorld } from './world.js';
 import { buildTower, buildEnemy, animateEnemy, renderThumbnails, geo, M, G, put } from './models.js';
 import { FX } from './fx.js';
 import { PostFX } from './post.js';
+import { setTextureTime } from './textures.js';
 import { Audio } from './audio.js';
 import { UI } from './ui.js';
 
@@ -27,6 +28,9 @@ const COMBO_TIERS = [
   [5, 'ON FIRE'], [10, 'UNSTOPPABLE'], [20, 'RAMPAGE'], [35, 'GODLIKE'], [50, 'LEGENDARY'], [80, 'MYTHIC'],
 ];
 const WHITE = new THREE.Color('#ffffff');
+const ZAP_BLUE = new THREE.Color('#8fb4ff');
+const CHAIN_HOP = 0.07;    // seconds between lightning jumps
+const CHAIN_REACH = 2.0;   // max jump distance in tiles
 const easeOutBack = (x) => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2); };
 const easeInOut = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
 
@@ -99,6 +103,16 @@ export class Game {
     this.world = createWorld(this.scene);
     this.fx = new FX(this.scene, this.camera, document.getElementById('floaters'));
     this.audio = new Audio();
+    this.audio.spatial = (p) => {
+      const v = this._sp || (this._sp = new THREE.Vector3());
+      v.copy(p).project(this.camera);
+      const d = p.distanceTo(this.controls.target);
+      let gain = Math.max(0.5, Math.min(1.15, 1.3 - d * 0.035));
+      if (Math.abs(v.x) > 1.05 || v.z > 1) gain *= 0.7;
+      return { pan: Math.max(-1, Math.min(1, v.x)) * 0.85, gain };
+    };
+    this.beatPulse = 0;
+    this.calmT = 0;
     this.groundPath = new Path(WAYPOINTS);
     this.flyPath = new Path(FLY_WAYPOINTS);
 
@@ -109,6 +123,7 @@ export class Game {
 
     this.ui = new UI(this);
     this.ui.setThumbs(this.makeThumbs());
+    this.warmShaders();
 
     this.keys = new Set();
     this.appliedShake = new THREE.Vector3();
@@ -128,6 +143,33 @@ export class Game {
   }
 
   // ---------- setup helpers ----------
+  // Compile the see-through (transparent) variants of every enemy material up front,
+  // so the first electrocution doesn't hitch on shader compilation.
+  warmShaders() {
+    const group = new THREE.Group();
+    this.warm = [];
+    for (const type of Object.keys(ENEMIES)) {
+      const m = buildEnemy(type);
+      m.rig.traverse((o) => {
+        if (!o.isMesh || o.userData.bone) return;
+        o.material = o.material.clone();
+        o.material.transparent = true;
+        o.material.depthWrite = false;
+        this.warm.push(o.material);
+      });
+      group.add(m.group);
+    }
+    this.scene.add(group);
+    const prev = this.renderer.getRenderTarget();
+    try {
+      this.renderer.setRenderTarget(this.composer.renderTarget1);
+      this.renderer.compile(this.scene, this.camera);
+    } finally {
+      this.renderer.setRenderTarget(prev);
+      this.scene.remove(group);
+    }
+  }
+
   makeThumbs() {
     const items = [];
     const index = [];
@@ -258,9 +300,15 @@ export class Game {
     if (this.post) { this.post.danger = 0; this.post.setMood([1, 1, 1], 1.08); this.post.damage = 0; }
     if (this.meteorLight) this.meteorLight.intensity = 0;
     this.audio?.setIntensity?.(0);
+    this.world?.setProgress(0);
+    this.world?.setOverride(null);
+    this.cine = null;
+    document.body.classList.remove('cine');
+    if (this.controls) this.controls.enabled = true;
     this.towers = [];
     this.enemies = [];
     this.projectiles = [];
+    this.chains = [];
     this.dying = [];
     this.spawnQueue = [];
     this.towerAt = new Map();
@@ -287,6 +335,7 @@ export class Game {
   start() {
     this.audio.init();
     this.resetState();
+    this.audio.setMusic('build', true);
     this.state = 'playing';
     this.controls.autoRotate = false;
     this.ui.showHud(true);
@@ -318,6 +367,7 @@ export class Game {
   toTitle() {
     this.state = 'title';
     this.resetState();
+    this.audio.setMusic('title', true);
     this.controls.autoRotate = true;
     this.ui.showHud(false);
     this.ui.showTitle();
@@ -338,6 +388,8 @@ export class Game {
   gameOver() {
     if (this.state !== 'playing') return;
     this.state = 'over';
+    this.world.setOverride('ember');
+    this.audio.setMusic('lose', true);
     this.audio.play('lose');
     this.audio.setIntensity(0);
     this.post.danger = 0;
@@ -356,7 +408,7 @@ export class Game {
         const q = this.tmpV2.set(kp.x + (Math.random() - 0.5) * 2.2, 0.4 + Math.random() * 1.8, kp.z + (Math.random() - 0.5) * 2.2);
         this.fx.explosion(q, 0.9 + Math.random() * 1.1, i % 2 ? '#ff8a3d' : '#ff5a4a', { scorch: i < 3 });
         this.fx.gib(q, { color: '#b8b09e', count: 8, speed: 5, size: 0.16, life: 1.8 });
-        this.audio.play('boom');
+        this.audio.play('boom', { pos: q, size: 0.9 });
         this.fx.shake(0.4);
       });
     }
@@ -367,6 +419,8 @@ export class Game {
   victory() {
     if (this.state !== 'playing') return;
     this.state = 'won';
+    this.world.setOverride('dawn');
+    this.audio.setMusic('win', true);
     this.audio.play('win');
     this.audio.setIntensity(0.2);
     this.setBuildType(null);
@@ -387,6 +441,7 @@ export class Game {
   slowmo(scale, dur) {
     this.slowScale = scale;
     this.slowT = this.slowDur = dur;
+    this.audio.slowFx(dur * 0.8);
   }
 
   punch({ fov = 0, bloom = 0, aberr = 0, blur = 0, shake = 0 } = {}) {
@@ -445,12 +500,17 @@ export class Game {
     const boss = events.some((e) => e.type === 'boss');
     const pp = this.world.portalPos;
     this.world.surge(boss ? 1.6 : 1);
+    this.world.setProgress((this.waveNo - 1) / (MAX_WAVES - 1));
+    this.world.setOverride(boss ? 'crimson' : null, 0.7);
     this.fx.ring(this.tmpV.set(pp.x, 0, pp.z), { color: '#c28bff', radius: boss ? 4.5 : 3, life: 0.8 });
     this.fx.pillar(this.tmpV.set(pp.x, 0, pp.z), { color: '#c28bff', radius: 0.9, height: 9, life: 0.9, opacity: 0.55 });
     this.fx.glow(this.tmpV.set(pp.x, 1, pp.z), { color: '#e6c8ff', color2: '#7a3cd6', count: 30, speed: 4, life: 1.0, size: 0.5, size2: 0, gravity: -0.5 });
     this.fx.flashLight(this.tmpV.set(pp.x + 0.5, 1.4, pp.z), '#b070ff', 90, 0.9, 14);
+    this.audio.setMusic(boss ? 'boss' : 'battle' + (this.waveNo < 10 ? 0 : this.waveNo < 20 ? 1 : 2), true);
+    this.audio.portalLevel(1);
     if (boss) {
       this.audio.play('boss');
+      this.startCinematic();
       this.ui.banner(`WAVE ${this.waveNo}`, 'THE COLOSSUS AWAKENS', 'boss');
       this.fx.shake(0.55);
       this.post.flash('#ff2a3a', 0.35, 1.6);
@@ -485,10 +545,11 @@ export class Game {
       pop: 0, healT: Math.random() * 0.5, group: model.group, shell: model.shell, height: model.height,
       anim: { ...model, rig: model.rig }, bar: null,
       spawnT: 0, flash: 0, lastStep: -1, iceT: 0, chip: 1, mats: [],
+      zapT: 0, zapOn: false, zapFlick: 0, zapPose: new Array(12).fill(0),
     };
     // per-enemy materials so a hit can flash white without touching the shared cache
     model.rig.traverse((o) => {
-      if (!o.isMesh) return;
+      if (!o.isMesh || o.userData.bone) return;
       o.material = o.material.clone();
       e.mats.push({ m: o.material, ec: o.material.emissive.clone(), ei: o.material.emissiveIntensity });
     });
@@ -521,6 +582,7 @@ export class Game {
     this.fx.burst(sp, { color: '#c28bff', count: 10, speed: 2.2, life: 0.5, size: 0.1, gravity: 0 });
     this.fx.glow(sp, { color: '#f0e0ff', color2: '#8a4cff', count: 4, speed: 1.2, life: 0.5, size: 0.7, size2: 0.1, drag: 3 });
     this.fx.ring(this.tmpV.set(this.tmpP.x, 0, this.tmpP.z), { color: '#c28bff', radius: def.boss ? 3 : 1, life: 0.45, opacity: 0.6 });
+    this.audio.play('spawn', { pos: sp });
     if (def.boss) {
       this.fx.shake(0.3);
       this.audio.play('thud');
@@ -541,9 +603,9 @@ export class Game {
     e.bar = null;
   }
 
-  setFlash(e, f) {
+  setFlash(e, f, tint = WHITE) {
     for (const r of e.mats) {
-      r.m.emissive.copy(r.ec).lerp(WHITE, f);
+      r.m.emissive.copy(r.ec).lerp(tint, f);
       r.m.emissiveIntensity = r.ei + f * 1.8;
     }
   }
@@ -557,7 +619,7 @@ export class Game {
     const above = this.tmpV.copy(e.pos).setY(e.pos.y + e.height + 0.25);
     if (opts.crit) {
       this.fx.text(above, Math.round(dmg) + '!', 'crit');
-      this.audio.play('crit');
+      this.audio.play('crit', { pos: e.pos });
       this.hitStop(0.045);
       this.fx.ring(this.bodyPoint(e, this.tmpV2).setY(0.1), { color: '#c8ff7a', radius: 1.1, life: 0.3 });
     } else if (opts.text || (this.numBudget >= 1 && dmg >= 6)) {
@@ -573,6 +635,8 @@ export class Game {
   }
 
   killEnemy(e, opts = {}) {
+    const zapped = e.zapT > 0;
+    if (zapped) this.endZap(e);
     e.alive = false;
     this.kills++;
     this.addGold(e.reward);
@@ -589,8 +653,14 @@ export class Game {
     const gp = this.tmpV.copy(e.pos).setY(e.pos.y + e.height + 0.35);
     this.fx.text(gp, '+' + e.reward, 'gold');
     this.ui.flyCoins(this.toScreen(top), Math.min(boss ? 14 : 4, 1 + Math.floor(e.reward / 6)));
-    this.audio.play('die');
-    this.audio.play('coin', { pitch: 1 + Math.min(14, this.combo) * 0.035 });
+    if (zapped || opts.zap) {
+      // fried: the skeleton bursts out in a shower of bones
+      this.fx.gib(top, { color: '#f1ecda', count: boss ? 16 : 8, speed: boss ? 5 : 3.6, size: boss ? 0.12 : 0.07, life: 1.2 });
+      this.fx.glow(top, { color: '#ffffff', color2: '#7a9cff', count: 6, speed: 3, life: 0.35, size: 0.3, size2: 0, gravity: 1 });
+    }
+    if (!e.flying) this.fx.splat(this.tmpV2.set(e.pos.x, 0, e.pos.z), col, boss ? 2.2 : e.type === 'brute' ? 1.0 : 0.65);
+    this.audio.play('die', { pos: e.pos, kind: e.type });
+    this.audio.play('coin', { n: Math.min(7, this.combo), pos: e.pos, vol: 0.8 });
     if (e.type === 'brute') { this.hitStop(0.035); this.fx.shake(0.07); }
     this.registerKill(e);
     if (boss) {
@@ -600,6 +670,7 @@ export class Game {
       this.punch({ fov: 6, bloom: 0.8, aberr: 0.016, blur: 0.06, shake: 0.5 });
       this.post.flash('#fff0c0', 0.6, 2.2);
       this.post.setMood([1, 1, 1], 1.08);
+      this.world.setOverride(null);
     }
     const i = this.enemies.indexOf(e);
     if (i >= 0) this.enemies.splice(i, 1);
@@ -609,6 +680,7 @@ export class Game {
   }
 
   leakEnemy(e) {
+    if (e.zapT > 0) this.endZap(e);
     e.alive = false;
     const i = this.enemies.indexOf(e);
     if (i >= 0) this.enemies.splice(i, 1);
@@ -631,6 +703,7 @@ export class Game {
     this.fx.flashLight(this.tmpV.set(kp.x, 1.2, kp.z), '#ff3a2a', 70, 0.5, 10);
     this.fx.text(this.tmpV.set(kp.x, 2.2, kp.z), '-' + e.leak, 'leak');
     this.ui.flashLives();
+    this.shockAt(kp, 0.03);
     this.combo = 0; this.comboT = 0; this.ui.setCombo(0);
     if (this.lives <= 0) {
       this.lives = 0;
@@ -638,8 +711,12 @@ export class Game {
     }
   }
 
+  // Effective range: towers on high ground see further.
+  rangeOf(t, stats = this.statsOf(t)) { return stats.range * (1 + ELEV_RANGE_BONUS * t.elev); }
+
   findTarget(t, stats, def) {
-    const r2 = stats.range * stats.range;
+    const range = this.rangeOf(t, stats);
+    const r2 = range * range;
     const px = t.pos.x, pz = t.pos.z;
     let best = null, bv = -Infinity;
     for (const e of this.enemies) {
@@ -684,11 +761,13 @@ export class Game {
     }
     this.gold -= def.cost;
     const w = tileToWorld(c, r);
+    const elev = this.world.elevOf(c, r);
+    const y = elev * ELEV_STEP;
     const model = buildTower(type, 1);
-    model.group.position.set(w.x, 7, w.z);
+    model.group.position.set(w.x, y + 7, w.z);
     this.scene.add(model.group);
     const t = {
-      id: this.nextId++, type, level: 1, c, r, pos: new THREE.Vector3(w.x, 0, w.z),
+      id: this.nextId++, type, level: 1, c, r, elev, pos: new THREE.Vector3(w.x, y, w.z),
       ...model, cd: 0.2 + Math.random() * 0.2, yaw: 0, mode: 'first', invested: def.cost,
       recoil: 0, headBase: model.head.position.clone(),
       landed: false, dropY: 7, dropV: 0, sq: 0, sqv: 0, armT: 0.15,
@@ -698,7 +777,7 @@ export class Game {
     this.towers.push(t);
     this.towerAt.set(this.tileKey(c, r), t);
     // drop-in telegraph: a landing mark that tightens as the tower falls
-    this.fx.disc(this.tmpV.set(w.x, 0, w.z), { color: def.accent, radius: 0.75, life: 0.32, opacity: 0.55 });
+    this.fx.disc(this.tmpV.set(w.x, 0, w.z), { color: def.accent, radius: 0.75, life: 0.32, opacity: 0.55, base: y });
     this.audio.play('whoosh');
     this.ui.refresh(true);
     return true;
@@ -709,23 +788,22 @@ export class Game {
     t.landed = true;
     t.dropY = 0;
     t.dropV = 0;
-    t.group.position.y = 0;
+    t.group.position.y = t.pos.y;
     t.sq = 0.5;
     t.sqv = 0;
-    const p = this.tmpV.set(t.pos.x, 0.1, t.pos.z);
+    const p = this.tmpV.set(t.pos.x, t.pos.y + 0.1, t.pos.z);
     this.fx.burst(p, { color: '#b79b73', count: 16, speed: 2.8, life: 0.5, size: 0.12, gravity: 6 });
     this.fx.gib(p, { color: '#9a8a70', count: 5, speed: 2.6, size: 0.07, life: 0.9 });
     for (let i = 0; i < 10; i++) {
       const a = (i / 10) * Math.PI * 2;
-      this.fx.smoke({ x: t.pos.x + Math.cos(a) * 0.3, y: 0.1, z: t.pos.z + Math.sin(a) * 0.3 }, { color: '#cdb98c', count: 1, speed: 1.0, life: 0.6, size: 0.2, size2: 0.65, alpha: 0.4, up: 0.1 });
+      this.fx.smoke({ x: t.pos.x + Math.cos(a) * 0.3, y: t.pos.y + 0.1, z: t.pos.z + Math.sin(a) * 0.3 }, { color: '#cdb98c', count: 1, speed: 1.0, life: 0.6, size: 0.2, size2: 0.65, alpha: 0.4, up: 0.1 });
     }
-    this.fx.ring(this.tmpV.set(t.pos.x, 0, t.pos.z), { color: def.accent, radius: 1.5, life: 0.5 });
-    this.fx.glow(this.tmpV.set(t.pos.x, 0.9, t.pos.z), { color: '#ffffff', color2: def.accent, count: 8, speed: 2.2, life: 0.5, size: 0.3, size2: 0, gravity: 1 });
-    this.fx.flashLight(this.tmpV.set(t.pos.x, 1.2, t.pos.z), def.accent, 22, 0.3, 6);
+    this.fx.ring(this.tmpV.set(t.pos.x, t.pos.y + 0, t.pos.z), { base: t.pos.y, color: def.accent, radius: 1.5, life: 0.5 });
+    this.fx.glow(this.tmpV.set(t.pos.x, t.pos.y + 0.9, t.pos.z), { color: '#ffffff', color2: def.accent, count: 8, speed: 2.2, life: 0.5, size: 0.3, size2: 0, gravity: 1 });
+    this.fx.flashLight(this.tmpV.set(t.pos.x, t.pos.y + 1.2, t.pos.z), def.accent, 22, 0.3, 6);
     this.fx.shake(0.1);
     this.punch({ bloom: 0.12 });
-    this.audio.play('place');
-    this.audio.play('thud');
+    this.audio.play('place', { pos: t.pos });
     this.ui.refresh(true);
   }
 
@@ -762,21 +840,21 @@ export class Game {
     t.invested += cost;
     t.level++;
     this.rebuildTowerModel(t);
-    const p = this.tmpV.set(t.pos.x, 0.9, t.pos.z);
+    const p = this.tmpV.set(t.pos.x, t.pos.y + 0.9, t.pos.z);
     this.fx.burst(p, { color: '#ffe27a', count: 24, speed: 3.4, life: 0.7, size: 0.1, gravity: 2 });
     this.fx.glow(p, { color: '#ffffff', color2: '#ffd24a', count: 1, speed: 0, life: 0.25, size: 3.2, size2: 0.4 });
     for (let i = 0; i < 26; i++) {
       const a = (i / 26) * Math.PI * 4, h = (i / 26) * 2.4;
-      this.fx.glow({ x: t.pos.x + Math.cos(a) * 0.55, y: 0.1 + h * 0.4, z: t.pos.z + Math.sin(a) * 0.55 }, { color: '#fff3b0', color2: '#ffb020', speed: 0.6, life: 0.9, size: 0.26, size2: 0, gravity: -2, up: 1, drag: 1 });
+      this.fx.glow({ x: t.pos.x + Math.cos(a) * 0.55, y: t.pos.y + 0.1 + h * 0.4, z: t.pos.z + Math.sin(a) * 0.55 }, { color: '#fff3b0', color2: '#ffb020', speed: 0.6, life: 0.9, size: 0.26, size2: 0, gravity: -2, up: 1, drag: 1 });
     }
-    this.fx.ring(this.tmpV.set(t.pos.x, 0, t.pos.z), { color: '#ffe27a', radius: 1.4, life: 0.5 });
-    this.fx.ring(this.tmpV.set(t.pos.x, 0, t.pos.z), { color: TOWERS[t.type].accent, radius: 2.2, life: 0.7, opacity: 0.6 });
-    this.fx.pillar(this.tmpV.set(t.pos.x, 0, t.pos.z), { color: '#ffe27a', radius: 0.55, height: 5, life: 0.6, opacity: 0.7 });
-    this.fx.flashLight(this.tmpV.set(t.pos.x, 1.4, t.pos.z), '#ffe27a', 45, 0.45, 8);
+    this.fx.ring(this.tmpV.set(t.pos.x, t.pos.y + 0, t.pos.z), { base: t.pos.y, color: '#ffe27a', radius: 1.4, life: 0.5 });
+    this.fx.ring(this.tmpV.set(t.pos.x, t.pos.y + 0, t.pos.z), { base: t.pos.y, color: TOWERS[t.type].accent, radius: 2.2, life: 0.7, opacity: 0.6 });
+    this.fx.pillar(this.tmpV.set(t.pos.x, t.pos.y + 0, t.pos.z), { base: t.pos.y, color: '#ffe27a', radius: 0.55, height: 5, life: 0.6, opacity: 0.7 });
+    this.fx.flashLight(this.tmpV.set(t.pos.x, t.pos.y + 1.4, t.pos.z), '#ffe27a', 45, 0.45, 8);
     this.fx.shake(0.08);
     this.punch({ bloom: 0.25, aberr: 0.003 });
-    this.ui.flyStars(this.toScreen(this.tmpV.set(t.pos.x, 1.4, t.pos.z)), t.level);
-    this.audio.play('upgrade');
+    this.ui.flyStars(this.toScreen(this.tmpV.set(t.pos.x, t.pos.y + 1.4, t.pos.z)), t.level);
+    this.audio.play('upgrade', { pos: t.pos });
     this.ui.refresh(true);
     this.ui.showInspector(t);
     this.updateRangeForSelection();
@@ -790,13 +868,13 @@ export class Game {
     this.scene.remove(t.group);
     this.towers.splice(this.towers.indexOf(t), 1);
     this.towerAt.delete(this.tileKey(t.c, t.r));
-    this.fx.text(this.tmpV.set(t.pos.x, 1.2, t.pos.z), '+' + refund, 'gold');
-    this.fx.burst(this.tmpV.set(t.pos.x, 0.4, t.pos.z), { color: '#d8c8a0', count: 16, speed: 2.8, life: 0.5, size: 0.11, gravity: 6 });
-    this.fx.gib(this.tmpV.set(t.pos.x, 0.6, t.pos.z), { color: '#b0a28c', count: 10, speed: 3, size: 0.1, life: 1.1 });
-    this.fx.smoke(this.tmpV.set(t.pos.x, 0.5, t.pos.z), { color: '#bfae8c', count: 6, speed: 1.2, life: 0.7, size: 0.3, size2: 0.9, alpha: 0.45 });
-    this.fx.ring(this.tmpV.set(t.pos.x, 0, t.pos.z), { color: '#f4c95d', radius: 1.3, life: 0.4 });
-    this.ui.flyCoins(this.toScreen(this.tmpV.set(t.pos.x, 0.8, t.pos.z)), 5);
-    this.audio.play('sell');
+    this.fx.text(this.tmpV.set(t.pos.x, t.pos.y + 1.2, t.pos.z), '+' + refund, 'gold');
+    this.fx.burst(this.tmpV.set(t.pos.x, t.pos.y + 0.4, t.pos.z), { color: '#d8c8a0', count: 16, speed: 2.8, life: 0.5, size: 0.11, gravity: 6 });
+    this.fx.gib(this.tmpV.set(t.pos.x, t.pos.y + 0.6, t.pos.z), { color: '#b0a28c', count: 10, speed: 3, size: 0.1, life: 1.1 });
+    this.fx.smoke(this.tmpV.set(t.pos.x, t.pos.y + 0.5, t.pos.z), { color: '#bfae8c', count: 6, speed: 1.2, life: 0.7, size: 0.3, size2: 0.9, alpha: 0.45 });
+    this.fx.ring(this.tmpV.set(t.pos.x, t.pos.y + 0, t.pos.z), { base: t.pos.y, color: '#f4c95d', radius: 1.3, life: 0.4 });
+    this.ui.flyCoins(this.toScreen(this.tmpV.set(t.pos.x, t.pos.y + 0.8, t.pos.z)), 5);
+    this.audio.play('sell', { pos: t.pos });
     this.selectTower(null);
     this.ui.refresh(true);
   }
@@ -829,13 +907,13 @@ export class Game {
 
   updateRangeForSelection() {
     if (this.selected) {
-      this.selMarker.position.set(this.selected.pos.x, 0.04, this.selected.pos.z);
+      this.selMarker.position.set(this.selected.pos.x, this.selected.pos.y + 0.04, this.selected.pos.z);
       this.selMarker.visible = true;
     } else this.selMarker.visible = false;
   }
 
-  showRange(x, z, range, color) {
-    this.rangeVis.position.set(x, 0.05, z);
+  showRange(x, z, range, color, y = 0) {
+    this.rangeVis.position.set(x, y + 0.05, z);
     this.rangeVis.scale.set(range, 1, range);
     for (const m of this.rangeMats) m.color.set(color);
     this.rangeVis.visible = true;
@@ -914,7 +992,7 @@ export class Game {
           this.scene.add(mesh);
           this.projectiles.push({ kind: 'arrow', mesh, target, speed: 18, dmg: stats.dmg, last: this.bodyPoint(target, new THREE.Vector3()), alive: true });
         }
-        this.audio.play('arrow');
+        this.audio.play('arrow', { pos: m });
         break;
       }
       case 'cannon': {
@@ -941,20 +1019,23 @@ export class Game {
         marker.scale.setScalar(stats.splash * 1.25);
         this.scene.add(marker);
         this.projectiles[this.projectiles.length - 1].marker = marker;
-        this.audio.play('cannon');
+        this.audio.play('cannon', { pos: m });
         break;
       }
       case 'frost': {
+        const range = this.rangeOf(t, stats);
         const p = this.tmpV.set(t.pos.x, 0, t.pos.z);
-        this.fx.ring(p, { color: '#8fe6ff', radius: stats.range, life: 0.55, opacity: 0.8 });
-        this.fx.burst(this.tmpV.set(t.pos.x, 1.2, t.pos.z), { color: '#bff3ff', count: 14, speed: 2.4, life: 0.5, size: 0.1, gravity: 1 });
-        const r2 = stats.range * stats.range;
+        this.fx.ring(p, { color: '#8fe6ff', radius: range, life: 0.55, opacity: 0.8, base: t.pos.y });
+        this.fx.burst(this.tmpV.set(t.pos.x, t.pos.y + 1.2, t.pos.z), { color: '#bff3ff', count: 14, speed: 2.4, life: 0.5, size: 0.1, gravity: 1 });
+        const r2 = range * range;
+        let chilled = 0;
         for (const e of this.enemies.slice()) {
           const dx = e.pos.x - t.pos.x, dz = e.pos.z - t.pos.z;
           if (dx * dx + dz * dz > r2) continue;
           const s = e.def.boss ? stats.slow * 0.6 : stats.slow;
           if (e.slowT <= 0 || s >= e.slowF) e.slowF = s;
           e.slowT = stats.dur;
+          if (chilled++ < 2) this.audio.play('chill', { pos: e.pos });
           this.fx.burst(this.bodyPoint(e, this.tmpV), { color: '#bff3ff', count: 4, speed: 1.4, life: 0.4, size: 0.08, gravity: 0 });
           this.fx.gib(this.bodyPoint(e, this.tmpV), { color: '#aeeaff', count: 2, speed: 1.6, size: 0.05, life: 0.7 });
           this.damageEnemy(e, stats.dmg, { color: '#bff3ff' });
@@ -962,46 +1043,26 @@ export class Game {
         // expanding frost ring of sparkles
         for (let i = 0; i < 34; i++) {
           const a = (i / 34) * Math.PI * 2;
-          this.fx.glow(this.tmpV.set(t.pos.x, 0.25, t.pos.z), { color: '#e6fbff', color2: '#4fc8ff', count: 1, speed: stats.range * 3.4, life: 0.5, size: 0.24, size2: 0, drag: 3.4, dir: { x: Math.cos(a), y: 0.02, z: Math.sin(a) }, cone: 0.08 });
+          this.fx.glow(this.tmpV.set(t.pos.x, t.pos.y + 0.25, t.pos.z), { color: '#e6fbff', color2: '#4fc8ff', count: 1, speed: range * 3.4, life: 0.5, size: 0.24, size2: 0, drag: 3.4, dir: { x: Math.cos(a), y: 0.02, z: Math.sin(a) }, cone: 0.08 });
         }
-        this.fx.disc(this.tmpV.set(t.pos.x, 0, t.pos.z), { color: '#7fe0ff', radius: stats.range, life: 0.4, opacity: 0.28 });
-        this.fx.flashLight(this.tmpV.set(t.pos.x, 1.4, t.pos.z), '#6fd8ff', 22, 0.3, 7);
-        this.audio.play('frost');
+        this.fx.disc(this.tmpV.set(t.pos.x, t.pos.y + 0, t.pos.z), { base: t.pos.y, color: '#7fe0ff', radius: range, life: 0.4, opacity: 0.28 });
+        this.fx.flashLight(this.tmpV.set(t.pos.x, t.pos.y + 1.4, t.pos.z), '#6fd8ff', 22, 0.3, 7);
+        this.audio.play('frost', { pos: t.pos });
         break;
       }
       case 'tesla': {
-        const hit = new Set([target]);
-        let prev = m;
-        let cur = target;
-        let dmg = stats.dmg;
-        for (let i = 0; i < stats.chains && cur; i++) {
-          const bp = this.bodyPoint(cur, new THREE.Vector3());
-          this.fx.bolt(prev, bp, { color: i === 0 ? '#e6efff' : '#9ab8ff', width: 0.045, jitter: 0.16, life: 0.22 });
-          this.fx.burst(bp, { color: '#cfe0ff', count: 5, speed: 2.2, life: 0.25, size: 0.08, gravity: 2 });
-          this.fx.glow(bp, { color: '#ffffff', color2: '#7a9cff', count: 1, speed: 0, life: 0.18, size: 0.9, size2: 0.2 });
-          if (i === 0) this.fx.flashLight(m, '#9ab8ff', 26, 0.14, 6);
-          this.damageEnemy(cur, dmg, { color: '#cfe0ff' });
-          dmg *= 0.85;
-          prev = bp;
-          // next link
-          let next = null, nd = 2.0 * 2.0;
-          for (const o of this.enemies) {
-            if (!o.alive || hit.has(o) || (o.flying && !def.air)) continue;
-            const dx = o.pos.x - bp.x, dz = o.pos.z - bp.z;
-            const d2 = dx * dx + dz * dz;
-            if (d2 < nd) { nd = d2; next = o; }
-          }
-          if (next) hit.add(next);
-          cur = next;
-        }
-        this.audio.play('zap');
+        // lightning jumps from enemy to enemy, one hop every CHAIN_HOP seconds (see updateChains)
+        const c = { tower: t, air: def.air, hit: new Set([target]), nodes: [{ e: null, p: m.clone() }], left: stats.chains, dmg: stats.dmg, timer: 0, linkT: 0.1, quiet: 0 };
+        this.chains.push(c);
+        this.chainHit(c, target);
+        this.audio.play('zap', { pos: m, chains: stats.chains });
         break;
       }
       case 'ballista': {
         const dx = target.pos.x - t.pos.x, dz = target.pos.z - t.pos.z;
         const len = Math.hypot(dx, dz) || 1;
         const ux = dx / len, uz = dz / len;
-        const maxD = stats.range + 0.6;
+        const maxD = this.rangeOf(t, stats) + 0.6;
         const crit = Math.random() < stats.crit;
         const hits = [];
         for (const e of this.enemies) {
@@ -1032,17 +1093,133 @@ export class Game {
         this.fx.flashLight(m, '#d6ff8a', 30, 0.16, 7);
         this.fx.shake(crit ? 0.1 : 0.03);
         if (crit) this.punch({ aberr: 0.004, bloom: 0.15 });
-        this.audio.play('snipe');
+        this.audio.play('snipe', { pos: m, crit });
         break;
       }
     }
+  }
+
+  // ---------- tesla chain lightning & electrocution ----------
+  chainHit(c, e) {
+    const bp = this.bodyPoint(e, new THREE.Vector3());
+    const hop = c.nodes.length - 1;
+    const prev = c.nodes[c.nodes.length - 1];
+    const from = prev.e && prev.e.alive ? this.bodyPoint(prev.e, this.tmpV2) : prev.p;
+    this.fx.bolt(from, bp, { color: hop === 0 ? '#e6efff' : '#9ab8ff', width: Math.max(0.03, 0.05 - hop * 0.004), jitter: 0.18, life: 0.2 });
+    this.fx.burst(bp, { color: '#cfe0ff', count: 6, speed: 2.4, life: 0.28, size: 0.08, gravity: 2 });
+    this.fx.glow(bp, { color: '#ffffff', color2: '#7a9cff', count: 1, speed: 0, life: 0.2, size: 1.0, size2: 0.2 });
+    this.fx.flashLight(bp, '#9ab8ff', hop === 0 ? 26 : 14, 0.14, 5);
+    if (hop === 0) this.fx.flashLight(from, '#9ab8ff', 26, 0.14, 6);
+    if (hop > 0) this.fx.ring(this.tmpV2.set(bp.x, 0, bp.z), { color: '#9ab8ff', radius: 0.55, life: 0.25, opacity: 0.6 });
+    c.nodes.push({ e, p: bp });
+    c.left--;
+    c.timer = CHAIN_HOP;
+    c.quiet = 0;
+    const dmg = c.dmg;
+    c.dmg *= 0.85;
+    this.electrocute(e);
+    this.damageEnemy(e, dmg, { color: '#cfe0ff', zap: true });
+  }
+
+  updateChains(dt) {
+    for (let i = this.chains.length - 1; i >= 0; i--) {
+      const c = this.chains[i];
+      if (c.left > 0) {
+        c.timer -= dt;
+        if (c.timer <= 0) {
+          const last = c.nodes[c.nodes.length - 1];
+          const lp = last.e && last.e.alive ? this.bodyPoint(last.e, this.tmpV) : last.p;
+          let next = null, nd = CHAIN_REACH * CHAIN_REACH;
+          for (const o of this.enemies) {
+            if (!o.alive || c.hit.has(o) || (o.flying && !c.air)) continue;
+            const dx = o.pos.x - lp.x, dz = o.pos.z - lp.z;
+            const d2 = dx * dx + dz * dz;
+            if (d2 < nd) { nd = d2; next = o; }
+          }
+          if (next) { c.hit.add(next); this.chainHit(c, next); } else c.left = 0;
+        }
+      } else c.quiet += dt;
+      // the whole chain stays wired together with crawling arcs while its victims convulse
+      c.linkT -= dt;
+      if (c.linkT <= 0) {
+        c.linkT = 0.09;
+        for (const n of c.nodes) if (n.e && n.e.alive) this.bodyPoint(n.e, n.p);
+        for (let k = 1; k < c.nodes.length; k++) {
+          const a = c.nodes[k - 1], b = c.nodes[k];
+          if (!(b.e && b.e.alive && b.e.zapT > 0)) continue;
+          this.fx.bolt(a.p, b.p, { color: '#8fb0ff', width: 0.022, jitter: 0.1, segs: 4, life: 0.1, glowWidth: 2.6 });
+        }
+      }
+      if (c.left <= 0 && c.quiet > 0.5) this.chains.splice(i, 1);
+    }
+  }
+
+  // Shock an enemy: body turns see-through blue, the skeleton flickers inside, limbs convulse.
+  electrocute(e, dur = 0.8) {
+    if (!e.alive) return;
+    if (e.zapT <= 0) {
+      for (const r of e.mats) { r.m.transparent = true; r.m.depthWrite = false; r.m.needsUpdate = true; }
+      e.zapFlick = 0;
+      e.zapOn = true;
+    }
+    e.zapT = Math.max(e.zapT, e.def.boss ? dur * 0.6 : dur);
+  }
+
+  updateZap(e, dt) {
+    e.zapT -= dt;
+    if (e.zapT <= 0) { this.endZap(e); return; }
+    const a = e.anim, P = e.zapPose;
+    const amp = Math.min(1, e.zapT / 0.2) * (e.def.boss ? 0.4 : 1);
+    e.zapFlick -= dt;
+    if (e.zapFlick <= 0) {
+      e.zapOn = !e.zapOn;
+      e.zapFlick = e.zapOn ? 0.05 + Math.random() * 0.05 : 0.025 + Math.random() * 0.035;
+      for (let i = 0; i < P.length; i++) P[i] = Math.random() * 2 - 1;
+    }
+    const xray = e.zapOn && e.zapT > 0.1;
+    for (const b of a.skel) b.visible = xray;
+    for (const r of e.mats) r.m.opacity = xray ? 0.14 : 1;
+    this.setFlash(e, xray ? 0.5 : 0.3, ZAP_BLUE);
+    // convulsions
+    a.rig.position.x = P[0] * 0.045 * amp;
+    a.rig.position.z = P[1] * 0.045 * amp;
+    a.rig.rotation.y = P[2] * 0.4 * amp;
+    a.rig.rotation.x = P[3] * 0.25 * amp;
+    a.rig.rotation.z = P[4] * 0.22 * amp;
+    e.group.position.y += Math.abs(P[5]) * 0.07 * amp;
+    a.legs.forEach((l, i) => { l.rotation.x = P[(6 + i) % 12] * 1.1 * amp; });
+    a.arms.forEach((m, i) => { m.rotation.x = (-1.3 + P[(8 + i) % 12] * 0.8) * amp; m.rotation.z = P[(10 + i) % 12] * 0.7 * amp; });
+    if (a.wings) a.wings.forEach((w, i) => { w.rotation.z = P[(7 + i * 3) % 12] * 1.2 * amp; });
+    if (a.head) a.head.rotation.x = P[9] * 0.6 * amp;
+    // crackling arcs over the body
+    if (Math.random() < dt * 22) {
+      const h = Math.max(0.3, e.height), x = e.pos.x, y = e.flying ? e.pos.y : e.pos.y + 0.05, z = e.pos.z;
+      const r = () => (Math.random() - 0.5) * 0.5;
+      this.fx.bolt(this.tmpV.set(x + r(), y + Math.random() * h, z + r()), this.tmpV2.set(x + r(), y + Math.random() * h, z + r()), { color: '#9ab8ff', width: 0.014, jitter: 0.05, segs: 3, life: 0.07, glowWidth: 2.4 });
+    }
+    if (Math.random() < dt * 18) {
+      this.fx.glow(this.bodyPoint(e, this.tmpV), { color: '#ffffff', color2: '#6f9bff', count: 1, speed: 1.8, life: 0.3, size: 0.12, size2: 0, gravity: 3, spread: 0.3 });
+    }
+  }
+
+  endZap(e) {
+    const a = e.anim;
+    e.zapT = 0;
+    e.flash = 0;
+    for (const r of e.mats) { r.m.opacity = 1; r.m.transparent = false; r.m.depthWrite = true; r.m.needsUpdate = true; }
+    for (const b of a.skel) b.visible = false;
+    a.rig.position.x = 0; a.rig.position.z = 0;
+    a.rig.rotation.set(0, 0, 0);
+    for (const m of a.arms) m.rotation.z = 0;
+    if (a.head) a.head.rotation.x = 0;
+    this.setFlash(e, 0);
   }
 
   explodeBall(p) {
     const pos = p.end;
     this.fx.explosion(this.tmpV2.copy(pos).setY(0.2), p.splash);
     this.fx.gib(this.tmpV2.set(pos.x, 0.2, pos.z), { color: '#8a7a60', count: 4 + Math.round(p.splash * 3), speed: 3.5, size: 0.08, life: 1.0 });
-    this.audio.play('boom');
+    this.audio.play('boom', { pos: pos, size: p.splash / 1.3 });
     let any = 0;
     for (const e of this.enemies.slice()) {
       if (e.flying) continue;
@@ -1053,6 +1230,7 @@ export class Game {
       any++;
     }
     if (any >= 3) this.hitStop(0.04);
+    if (p.splash >= 1.3) this.shockAt(pos, 0.012 + p.splash * 0.006);
   }
 
   explodeMeteor(p) {
@@ -1078,8 +1256,8 @@ export class Game {
     this.punch({ fov: 7, bloom: 1.0, aberr: 0.022, blur: 0.09, shake: 1 });
     this.post.flash('#fff1cc', 0.85, 2.4);
     this.audio.play('impact');
-    this.audio.play('boom');
-    this.audio.play('cannon');
+    this.audio.play('boom', { pos, size: 2.2 });
+    this.shockAt(pos, 0.05);
     const dmg = 220 + 35 * Math.max(1, this.waveNo);
     for (const e of this.enemies.slice()) {
       const d = Math.hypot(e.pos.x - pos.x, e.pos.z - pos.z);
@@ -1124,7 +1302,8 @@ export class Game {
       const squash = e.pop * 0.12;
       e.group.scale.set(spawnS * (1 + squash), spawnS * (1 - squash * 0.8), spawnS * (1 + squash));
       e.shell.visible = e.slowT > 0;
-      if (e.flash > 0) {
+      if (e.zapT > 0) e.flash = 0;
+      else if (e.flash > 0) {
         e.flash = Math.max(0, e.flash - dt * 7);
         this.setFlash(e, e.flash * e.flash);
       }
@@ -1139,11 +1318,16 @@ export class Game {
           if (heavy || Math.random() < 0.45) {
             this.fx.smoke(this.tmpV.set(e.pos.x, 0.04, e.pos.z), { color: '#cdb98c', count: heavy ? 3 : 1, speed: 0.5, life: 0.5, size: 0.08 + heavy * 0.1, size2: 0.3 + heavy * 0.35, alpha: 0.28, up: 0.15, spread: heavy ? 0.5 : 0.12 });
           }
-          if (heavy === 2) { this.fx.shake(0.07); this.audio.play('step'); this.fx.ring(this.tmpV.set(e.pos.x, 0, e.pos.z), { color: '#c9a56a', radius: 1.6, life: 0.4, opacity: 0.35 }); }
+          if (heavy === 2) { this.fx.shake(0.07); this.audio.play('step', { pos: e.pos }); this.fx.ring(this.tmpV.set(e.pos.x, 0, e.pos.z), { color: '#c9a56a', radius: 1.6, life: 0.4, opacity: 0.35 }); }
           else if (heavy === 1 && Math.random() < 0.5) this.fx.shake(0.012);
         }
       }
       animateEnemy(e, e.phase, this.time);
+      if (e.zapT > 0) this.updateZap(e, dt);
+      if (e.type === 'flyer' && Math.random() < dt * 16) this.fx.glow(this.bodyPoint(e, this.tmpV), { color: '#e0b0ff', color2: '#6a2ab8', speed: 0.2, life: 0.55, size: 0.16, size2: 0, alpha: 0.7, spread: 0.1 });
+      else if (e.type === 'shaman' && Math.random() < dt * 10) this.fx.glow(this.bodyPoint(e, this.tmpV), { color: '#b8ffd8', color2: '#1fa87a', speed: 0.4, life: 0.8, size: 0.13, size2: 0, gravity: -0.8, alpha: 0.8, spread: 0.35 });
+      else if (e.type === 'boss' && Math.random() < dt * 30) this.fx.glow(this.tmpV.set(e.pos.x + (Math.random() - 0.5) * 1.4, e.pos.y + Math.random() * e.height, e.pos.z + (Math.random() - 0.5) * 1.2), { color: '#ffd080', color2: '#ff4a10', speed: 0.5, life: 1.1, size: 0.22, size2: 0, gravity: -2.2, alpha: 0.9, up: 1 });
+      else if (e.type === 'runner' && Math.random() < dt * 9) this.fx.smoke(this.tmpV.set(e.pos.x, 0.05, e.pos.z), { color: '#cdb98c', count: 1, speed: 0.3, life: 0.5, size: 0.12, size2: 0.4, alpha: 0.22, up: 0.1 });
       if (e.def.heals) {
         e.healT -= dt;
         if (e.healT <= 0) {
@@ -1156,6 +1340,7 @@ export class Game {
             healed = true;
             this.fx.burst(this.bodyPoint(o, this.tmpV), { color: '#7dffb8', count: 3, speed: 1.2, life: 0.5, size: 0.07, gravity: -1 });
           }
+          if (healed) this.audio.play('heal', { pos: e.pos });
           if (healed) this.fx.ring(this.tmpV.set(e.pos.x, 0, e.pos.z), { color: '#7dffb8', radius: 1.7, life: 0.45, opacity: 0.5 });
         }
       }
@@ -1168,7 +1353,7 @@ export class Game {
       if (!t.landed) {
         t.dropV -= 46 * dt;
         t.dropY += t.dropV * dt;
-        t.group.position.y = Math.max(0, t.dropY);
+        t.group.position.y = t.pos.y + Math.max(0, t.dropY);
         t.group.scale.set(0.9, 1.15, 0.9);
         if (t.dropY <= 0) { t.group.scale.set(1, 1, 1); this.towerLanded(t); }
         continue;
@@ -1182,14 +1367,14 @@ export class Game {
       if (t.armT > 0) t.armT -= dt;
       // idle ambience per tower type
       if (t.type === 'tesla' && Math.random() < dt * 2.5) {
-        const o = t.fx.orb ? t.fx.orb.getWorldPosition(this.tmpV) : this.tmpV.set(t.pos.x, 1.2, t.pos.z);
+        const o = t.fx.orb ? t.fx.orb.getWorldPosition(this.tmpV) : this.tmpV.set(t.pos.x, t.pos.y + 1.2, t.pos.z);
         const a = Math.random() * 6.28;
         this.fx.bolt(o, this.tmpV2.set(o.x + Math.cos(a) * 0.45, o.y - 0.15 + Math.random() * 0.3, o.z + Math.sin(a) * 0.45), { color: '#9ab8ff', width: 0.02, jitter: 0.07, life: 0.1, segs: 4, glowWidth: 2.4 });
       } else if (t.type === 'frost' && Math.random() < dt * 5) {
-        this.fx.glow(this.tmpV.set(t.pos.x + (Math.random() - 0.5) * 0.7, 0.4 + Math.random() * 0.8, t.pos.z + (Math.random() - 0.5) * 0.7), { color: '#e6fbff', color2: '#4fc8ff', speed: 0.25, life: 1.0, size: 0.12, size2: 0, gravity: -0.3, alpha: 0.9 });
+        this.fx.glow(this.tmpV.set(t.pos.x + (Math.random() - 0.5) * 0.7, t.pos.y + 0.4 + Math.random() * 0.8, t.pos.z + (Math.random() - 0.5) * 0.7), { color: '#e6fbff', color2: '#4fc8ff', speed: 0.25, life: 1.0, size: 0.12, size2: 0, gravity: -0.3, alpha: 0.9 });
       }
       if (t.level >= 3 && Math.random() < dt * 2) {
-        this.fx.glow(this.tmpV.set(t.pos.x + (Math.random() - 0.5) * 0.5, 0.9 + Math.random() * 0.8, t.pos.z + (Math.random() - 0.5) * 0.5), { color: '#fff3b0', color2: def.accent, speed: 0.2, life: 0.9, size: 0.1, size2: 0, gravity: -0.4, alpha: 0.8 });
+        this.fx.glow(this.tmpV.set(t.pos.x + (Math.random() - 0.5) * 0.5, t.pos.y + 0.9 + Math.random() * 0.8, t.pos.z + (Math.random() - 0.5) * 0.5), { color: '#fff3b0', color2: def.accent, speed: 0.2, life: 0.9, size: 0.1, size2: 0, gravity: -0.4, alpha: 0.8 });
       }
       t.cd -= dt;
       if (t.fx.spin) t.fx.spin.rotation.y += dt * (t.type === 'frost' ? 1.3 : 2.4);
@@ -1221,6 +1406,8 @@ export class Game {
       }
     }
 
+    this.updateChains(dt);
+
     // projectiles
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i];
@@ -1234,7 +1421,7 @@ export class Game {
           if (p.target.alive) {
             this.fx.burst(p.last, { color: '#ffe9a8', count: 4, speed: 2, life: 0.2, size: 0.07, gravity: 4 });
             this.damageEnemy(p.target, p.dmg);
-            this.audio.play('hit');
+            this.audio.play('hit', { pos: p.last, armor: p.target.armor });
           }
           done = true;
         } else {
@@ -1314,7 +1501,7 @@ export class Game {
           const q = this.tmpV.set(d.x0 + (Math.random() - 0.5) * 1.1, d.y0 + 0.4 + Math.random() * d.height, d.z0 + (Math.random() - 0.5) * 1.1);
           this.fx.explosion(q, 0.45 + k * 0.7, '#ffb04a', { scorch: false, light: false });
           this.fx.shake(0.08);
-          this.audio.play('boom');
+          this.audio.play('boom', { pos: q, size: 0.6 });
         }
       } else {
         this.setFlash(d, 1);
@@ -1364,14 +1551,20 @@ export class Game {
       this.heartT -= dt;
       if (this.heartT <= 0) { this.heartT = 1.15 - danger * 0.4; this.audio.play('heart'); }
     }
-    // music reacts to what's on the field
+    // music follows the fight: build <-> battle tiers <-> boss, and intensity layers
     const live = this.enemies.length + this.spawnQueue.length;
+    const bossLive = this.enemies.some((q) => q.def.boss) || this.spawnQueue.some((q) => q.type === 'boss');
+    this.calmT = live > 0 ? 0 : this.calmT + dt;
     let inten = 0;
     if (live > 0) {
-      inten = 0.4 + 0.3 * Math.min(1, this.waveNo / MAX_WAVES) + Math.min(0.15, live * 0.01);
-      if (this.enemies.some((q) => q.def.boss)) inten = 1;
+      inten = 0.55 + 0.25 * Math.min(1, this.waveNo / MAX_WAVES) + Math.min(0.15, live * 0.01);
+      if (bossLive) inten = 1;
     }
+    if (this.waveNo > 0 && (live > 0 || this.calmT < 1.2)) this.audio.setMusic(bossLive ? 'boss' : 'battle' + (this.waveNo < 10 ? 0 : this.waveNo < 20 ? 1 : 2));
+    else this.audio.setMusic('build');
     this.audio.setIntensity(Math.min(1, inten + danger * 0.2));
+    this.audio.setDanger(danger);
+    this.audio.portalLevel(live > 0 ? 0.35 : 0);
 
     // wave clear
     if (this.clearPending && this.enemies.length === 0 && this.spawnQueue.length === 0) {
@@ -1379,8 +1572,8 @@ export class Game {
       const bonus = 20 + this.waveNo * 3;
       this.addGold(bonus);
       this.ui.toast(`Wave ${this.waveNo} cleared  +${bonus}`, 'gold', 2200);
-      this.audio.play('coin');
-      this.audio.play('ding');
+      this.audio.play('clear');
+      if (this.waveNo % 5 === 0) for (let i = 0; i < 3; i++) this.later(0.15 + i * 0.35, () => this.fireworkBurst());
       const kp = this.world.keepPos;
       this.fx.ring(this.tmpV.set(kp.x, 0, kp.z), { color: '#ffd24a', radius: 3.4, life: 0.8, opacity: 0.7 });
       this.fx.glow(this.tmpV.set(kp.x, 1.5, kp.z), { color: '#fff3b0', color2: '#ffb020', count: 36, speed: 4.5, life: 1.1, size: 0.34, size2: 0, gravity: 3 });
@@ -1409,7 +1602,40 @@ export class Game {
     this.punch({ fov: 8, bloom: 1.2, aberr: 0.026, blur: 0.1, shake: 1 });
     this.post.flash('#fff6d8', 0.95, 1.6);
     this.audio.play('impact');
-    this.audio.play('win');
+    this.audio.play('clear');
+    this.shockAt(top, 0.06);
+  }
+
+  // boss entrance: letterbox bars, the camera swings over to the portal, slow-mo, then returns
+  startCinematic() {
+    if (this.intro || this.cine) return;
+    const pp = this.world.portalPos;
+    this.cine = {
+      t: 0, dur: 3.4,
+      fromPos: this.camera.position.clone(), fromTarget: this.controls.target.clone(),
+      toTarget: new THREE.Vector3(pp.x + 2.2, 1.2, pp.z),
+      toPos: new THREE.Vector3(pp.x + 6.5, 4.2, pp.z + 7.5),
+    };
+    this.controls.enabled = false;
+    document.body.classList.add('cine');
+    this.slowmo(0.4, 2.4);
+    this.fovKick = Math.max(this.fovKick, 3);
+  }
+
+  // screen-space shockwave centred on a world point
+  shockAt(p, str = 0.04) {
+    const s = this.toScreen(p, {});
+    this.post.shockwave(s.x / window.innerWidth, 1 - s.y / window.innerHeight, str);
+  }
+
+  // music beat -> subtle visual pulse (stronger on the bar line)
+  onBeat(bt) {
+    const k = bt.strong ? 1 : 0.5;
+    this.beatPulse = Math.max(this.beatPulse, k);
+    const live = this.state === 'playing' && (this.enemies.length > 0 || this.spawnQueue.length > 0);
+    this.bloomKick = Math.max(this.bloomKick, (live ? 0.07 : 0.03) * k);
+    if (live) this.fovKick = Math.max(this.fovKick, 0.16 * k);
+    this.world.beat?.(k);
   }
 
   // ---------- input ----------
@@ -1440,6 +1666,13 @@ export class Game {
       if (b === 0) this.onClick();
       else if (b === 2) this.onRightClick();
     });
+    const wake = () => {
+      if (this.audio.ctx) return;
+      this.audio.init();
+      if (this.state === 'title') this.audio.setMusic('title', true);
+    };
+    window.addEventListener('pointerdown', wake, { once: true });
+    window.addEventListener('keydown', wake, { once: true });
     window.addEventListener('resize', () => this.resize());
     window.addEventListener('keydown', (e) => this.onKey(e, true));
     window.addEventListener('keyup', (e) => this.onKey(e, false));
@@ -1459,11 +1692,21 @@ export class Game {
     this.hoverTile = null;
     if (this.pointerValid) {
       this.raycaster.setFromCamera(this.mouse, this.camera);
-      const hit = this.raycaster.ray.intersectPlane(this.plane, this.hoverWorld);
+      // intersect the ground, then re-intersect at the height of the tile found (hills shift the hit)
+      this.plane.constant = 0;
+      let hit = this.raycaster.ray.intersectPlane(this.plane, this.hoverWorld);
+      for (let i = 0; hit && i < 3; i++) {
+        const [c, r] = worldToTile(this.hoverWorld.x, this.hoverWorld.z);
+        const y = this.world.inGrid(c, r) ? this.world.heightOf(c, r) : 0;
+        if (Math.abs(y + this.plane.constant) < 1e-4) break;
+        this.plane.constant = -y;
+        hit = this.raycaster.ray.intersectPlane(this.plane, this.hoverWorld) || hit;
+      }
       if (hit) {
         const [c, r] = worldToTile(this.hoverWorld.x, this.hoverWorld.z);
         if (c >= -2 && r >= -2 && c < GRID_W + 2 && r < GRID_H + 2) this.hoverTile = [c, r];
       }
+      this.plane.constant = 0;
     }
     this.refreshCursorVisuals();
   }
@@ -1490,28 +1733,30 @@ export class Game {
         const ok = this.canPlace(c, r);
         const def = TOWERS[this.buildType];
         const afford = this.gold >= def.cost;
-        this.tileHi.position.set(w.x, 0.03, w.z);
+        const hy = this.world.heightOf(c, r);
+        this.tileHi.position.set(w.x, hy + 0.03, w.z);
         this.tileHi.visible = true;
         const col = ok && afford ? '#46ff8a' : ok ? '#ffcf4a' : '#ff4a4a';
         this.tileHiFill.color.set(col);
         this.tileHiEdge.color.set(col);
         if (ok) {
           const g = this.getGhost(this.buildType);
-          g.position.set(w.x, 0, w.z);
+          g.position.set(w.x, hy, w.z);
+          g.userData.baseY = hy;
           g.visible = true;
           this.tintGhost(g, afford);
         }
-        this.showRange(w.x, w.z, def.levels[0].range, ok ? def.accent : '#ff4a4a');
+        this.showRange(w.x, w.z, def.levels[0].range * (1 + ELEV_RANGE_BONUS * this.world.elevOf(c, r)), ok ? def.accent : '#ff4a4a', hy);
         rangeShown = true;
       } else if (existing) {
-        this.showRange(existing.pos.x, existing.pos.z, this.statsOf(existing).range, TOWERS[existing.type].accent);
+        this.showRange(existing.pos.x, existing.pos.z, this.rangeOf(existing), TOWERS[existing.type].accent, existing.pos.y);
         rangeShown = true;
         this.canvas.style.cursor = 'pointer';
       }
     }
     if (!rangeShown) {
       if (this.selected) {
-        this.showRange(this.selected.pos.x, this.selected.pos.z, this.statsOf(this.selected).range, TOWERS[this.selected.type].accent);
+        this.showRange(this.selected.pos.x, this.selected.pos.z, this.rangeOf(this.selected), TOWERS[this.selected.type].accent, this.selected.pos.y);
       } else this.rangeVis.visible = false;
     }
   }
@@ -1533,7 +1778,7 @@ export class Game {
       this.refreshCursorVisuals();
     } else if (t) {
       this.selectTower(t);
-      this.audio.play('click');
+      this.audio.play('select');
     } else {
       this.selectTower(null);
     }
@@ -1577,12 +1822,14 @@ export class Game {
   togglePause() {
     if (this.state !== 'playing') return;
     this.paused = !this.paused;
+    this.audio.setPaused(this.paused);
     this.ui.refresh(true);
     this.ui.showPause(this.paused);
   }
 
   cycleSpeed() {
     this.speed = SPEEDS[(SPEEDS.indexOf(this.speed) + 1) % SPEEDS.length];
+    this.audio.setTempoScale([1, 1.08, 1.16][SPEEDS.indexOf(this.speed)]);
     this.audio.play('click');
     this.ui.refresh(true);
   }
@@ -1629,8 +1876,8 @@ export class Game {
     this.fx.glow(o, { color: c2, color2: c1, count: 70, speed: 6.5, life: 1.5, size: 0.34, size2: 0, gravity: 3.2, drag: 1.4 });
     this.fx.glow(o, { color: '#ffffff', color2: c1, count: 24, speed: 3.2, life: 1.9, size: 0.2, size2: 0, gravity: 1.6, drag: 1.0 });
     this.fx.flashLight(this.tmpV2.set(x, y - 1, z), c1, 80, 0.5, 18);
-    this.audio.play('boom');
-    this.audio.play('ding');
+    this.audio.play('boom', { pos: o, size: 0.5 });
+    this.audio.play('ding', { pos: o });
     this.fx.shake(0.05);
   }
 
@@ -1674,6 +1921,11 @@ export class Game {
       if (tm.t <= 0) { this.timers.splice(i, 1); tm.fn(); }
     }
     this.post.update(dt);
+    const bt = this.audio.pollBeat();
+    if (bt && !this.paused) this.onBeat(bt);
+    this.beatPulse = Math.max(0, this.beatPulse - dt * 4.5);
+    this.post.beat = this.beatPulse * (this.state === 'playing' ? 1 : 0.5);
+    document.documentElement.style.setProperty('--beat', this.beatPulse.toFixed(3));
     this.fovKick *= Math.exp(-dt * (this.intro ? 1.4 : 5));
     if (Math.abs(this.fovKick) < 0.01) this.fovKick = 0;
     const fov = BASE_FOV - this.fovKick;
@@ -1693,7 +1945,8 @@ export class Game {
       this.fx.update(dt * ts, this.renderer.domElement.height, this.camera.fov);
     }
     if (sdt > 0) this.fx.update(sdt, this.renderer.domElement.height, this.camera.fov);
-    this.world.update(this.realTime, dt);
+    setTextureTime(this.realTime);
+    this.world.update(this.realTime, dt, sdt > 0 ? this.fx : null);
 
     if (this.fireworks > 0 && this.state === 'won') {
       this.fireworks -= dt;
@@ -1714,6 +1967,16 @@ export class Game {
       this.controls.target.lerpVectors(it.fromTarget, HOME_TARGET, k);
       this.camera.position.setFromSpherical(sp).add(this.controls.target);
       if (it.t >= it.dur) { this.intro = null; this.controls.enabled = true; }
+    }
+
+    if (this.cine) {
+      const c = this.cine;
+      c.t += dt;
+      const k = Math.min(1, c.t / c.dur);
+      const e = k < 0.3 ? easeInOut(k / 0.3) : k < 0.72 ? 1 : 1 - easeInOut((k - 0.72) / 0.28);
+      this.controls.target.lerpVectors(c.fromTarget, c.toTarget, e);
+      this.camera.position.lerpVectors(c.fromPos, c.toPos, e);
+      if (k >= 1) { this.cine = null; this.controls.enabled = true; document.body.classList.remove('cine'); }
     }
 
     // portal ambient sparks
@@ -1751,7 +2014,7 @@ export class Game {
     }
     if (this.tileHi.visible) this.tileHiFill.opacity = 0.26 + Math.sin(this.realTime * 7) * 0.08;
     if (this.rangeVis.visible) this.rangeMats[0].opacity = 0.75 + Math.sin(this.realTime * 3.2) * 0.15;
-    for (const g of Object.values(this.ghosts)) if (g.visible) g.position.y = 0.06 + Math.sin(this.realTime * 4) * 0.04;
+    for (const g of Object.values(this.ghosts)) if (g.visible) g.position.y = (g.userData.baseY || 0) + 0.06 + Math.sin(this.realTime * 4) * 0.04;
 
     this.camera.position.sub(this.appliedShake);
     this.controls.update();

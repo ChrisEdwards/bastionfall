@@ -19,6 +19,8 @@
   <div id="floaters"></div>
   <div id="coinlayer"></div>
   <canvas id="confetti" class="hidden"></canvas>
+  <div id="heat"></div>
+  <div id="cine"><i></i><i></i></div>
 
   <div id="hud" class="hidden">
     <div id="topbar">
@@ -60,10 +62,12 @@
   </div>
 
   <div id="title" class="overlay">
+    <canvas id="embers"></canvas>
     <div class="title-card">
       <div class="logo" aria-label="Bastionfall"><b>B</b><b>A</b><b>S</b><b>T</b><b>I</b><b>O</b><b>N</b><span><b>F</b><b>A</b><b>L</b><b>L</b></span></div>
       <p class="tag">Hold the last keep on the sky-island. Thirty waves are coming.</p>
       <button id="btn-play" class="btn go huge">Defend the Keep</button>
+      <div id="soundhint">🔊 Click anywhere to enable sound</div>
       <div id="title-strip"></div>
       <ul class="tips">
         <li><b>Build</b> towers on green tiles — hotkeys <kbd>1</kbd>–<kbd>5</kbd></li>
