@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bastionfall — 3D Tower Defense</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./node_modules/three/build/three.module.js",
+        "three/addons/": "./node_modules/three/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="app"></div>
+  <div id="floaters"></div>
+
+  <div id="hud" class="hidden">
+    <div id="topbar">
+      <div class="brand">BASTION<span>FALL</span></div>
+      <div class="stat" id="stat-lives" title="Lives"><i class="heart"></i><b id="v-lives">20</b></div>
+      <div class="stat" id="stat-gold" title="Gold"><i class="coin big"></i><b id="v-gold">0</b></div>
+      <div class="stat" id="stat-wave" title="Wave">Wave <b id="v-wave">0/30</b></div>
+      <div class="spacer"></div>
+      <button class="tb" id="btn-auto" title="Auto-send waves (N)">Auto</button>
+      <button class="tb" id="btn-speed" title="Game speed (F)">1×</button>
+      <button class="tb" id="btn-pause" title="Pause (P)">❚❚</button>
+      <button class="tb" id="btn-sound" title="Sound">🔊</button>
+    </div>
+
+    <div id="toasts"></div>
+
+    <div id="inspector" class="panel hidden"></div>
+
+    <div id="towerbar" class="panel"></div>
+
+    <div id="wavebox" class="panel">
+      <div class="wb-title">Next · Wave <b id="wb-num">1</b></div>
+      <div id="wb-icons"></div>
+      <button id="btn-wave" class="btn go"><span id="btn-wave-label">Start First Wave</span> <kbd>Space</kbd></button>
+      <button id="btn-meteor" class="btn meteor" title="Call down a meteor (M)">
+        <span class="orb"></span><span>Meteor Strike</span> <kbd>M</kbd><span id="meteor-cd" class="cd"></span>
+      </button>
+    </div>
+
+    <div id="tooltip" class="panel hidden"></div>
+    <div id="help">Left-drag rotate · Right-drag pan · Wheel zoom · Q/E turn · 1-5 build · Esc cancel</div>
+  </div>
+
+  <div id="pause" class="hidden">
+    <div class="pause-card"><h2>PAUSED</h2><button id="btn-resume" class="btn go">Resume <kbd>P</kbd></button></div>
+  </div>
+
+  <div id="title" class="overlay">
+    <div class="title-card">
+      <div class="logo">BASTION<span>FALL</span></div>
+      <p class="tag">Hold the last keep on the sky-island. Thirty waves are coming.</p>
+      <button id="btn-play" class="btn go huge">Defend the Keep</button>
+      <div id="title-strip"></div>
+      <ul class="tips">
+        <li><b>Build</b> towers on green tiles — hotkeys <kbd>1</kbd>–<kbd>5</kbd></li>
+        <li><b>Upgrade</b> to level 3 for new looks and big power spikes</li>
+        <li>Bats <b>fly</b> over the route — Mortars can't hit them</li>
+        <li>Armored brutes shrug off arrows — bring heavy hitters</li>
+        <li>Call a <b>Meteor</b> with <kbd>M</kbd> when things get hairy</li>
+      </ul>
+    </div>
+  </div>
+
+  <div id="end" class="overlay hidden">
+    <div class="title-card">
+      <h1 id="end-title">VICTORY</h1>
+      <p id="end-sub" class="tag"></p>
+      <div id="end-stats"></div>
+      <div class="end-btns">
+        <button id="btn-endless" class="btn go hidden">Continue (Endless)</button>
+        <button id="btn-again" class="btn go">Play Again</button>
+        <button id="btn-title" class="btn">Title</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

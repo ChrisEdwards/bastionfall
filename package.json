@@ -1,0 +1,12 @@
+{
+  "name": "bastionfall",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bastionfall - a 3D tower defense game on a floating island",
+  "scripts": {
+    "start": "python3 -m http.server 8080"
+  },
+  "dependencies": {
+    "three": "0.187.0"
+  }
+}
