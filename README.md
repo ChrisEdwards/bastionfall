@@ -42,6 +42,12 @@ No audio files either. `music.js` is a look-ahead sequencer playing one heroic t
 
 `src/config.js` data (map, towers, enemies, waves) · `hex.js` hex-grid math · `path.js` road, flight path, elevation · `terrain.js` beveled hex tiles + rock underbelly · `models.js` 3D models + thumbnails · `textures.js` procedural textures · `world.js` island, sky, mood · `game.js` logic/input · `fx.js` effects · `post.js` screen pass · `ui.js` DOM HUD · `audio.js` SFX engine · `music.js` soundtrack.
 
+## How it was made
+
+This game was vibe-coded 100% with Claude Sonnet 5.5 and Claude Code. I never looked at the code. That approach is great for games you don't plan to maintain over the long haul. I'm impressed by the quality Sonnet achieved in only a few hours of work. Models are impressive these days!
+
+I do write production software for my day job, and I don't vibe code it. That's a whole different type of development.
+
 ## License
 
 [MIT](LICENSE)
