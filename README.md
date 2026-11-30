@@ -39,3 +39,7 @@ No audio files either. `music.js` is a look-ahead sequencer playing one heroic t
 ## Layout
 
 `src/config.js` data (map, towers, enemies, waves) · `hex.js` hex-grid math · `path.js` road, flight path, elevation · `terrain.js` beveled hex tiles + rock underbelly · `models.js` 3D models + thumbnails · `textures.js` procedural textures · `world.js` island, sky, mood · `game.js` logic/input · `fx.js` effects · `post.js` screen pass · `ui.js` DOM HUD · `audio.js` SFX engine · `music.js` soundtrack.
+
+## License
+
+[MIT](LICENSE)
