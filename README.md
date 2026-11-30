@@ -2,6 +2,8 @@
 
 A 3D tower defense game on a floating sky-island. Built with three.js: every tower, enemy and UI icon is a 3D model, with real-time shadows, bloom, particles, procedural textures and procedural audio. No art or audio files.
 
+![Bastionfall gameplay](docs/screenshot.png)
+
 ## Run
 
 ```
